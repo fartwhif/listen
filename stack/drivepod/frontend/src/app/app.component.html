@@ -581,7 +581,7 @@
                    (ngModelChange)="grabbyMixEnabled.set($event); saveConfig()">
             <span class="font-medium">Enable GrabbyTube shufflebag</span>
           </label>
-          <span class="text-xs text-emerald-400 whitespace-nowrap">Default: ON</span>
+          <span class="text-xs text-zinc-500 whitespace-nowrap">Default: OFF</span>
         </div>
 
         <div class="flex items-center gap-3 bg-zinc-700/50 p-3 rounded-xl mb-4">
@@ -611,13 +611,9 @@
         <div>
           <span class="font-medium">Bitrate:</span>
           <select [(ngModel)]="preferredBitrate" (ngModelChange)="onBitrateChange()" class="bg-zinc-800 px-4 py-2 rounded-xl ml-3 text-white">
-            <option [value]="32">32 kbps</option>
-            <option [value]="48">48 kbps</option>
-            <option [value]="64">64 kbps</option>
-            <option [value]="96">96 kbps</option>
-            <option [value]="128" selected>128 kbps</option>
-            <option [value]="160">160 kbps</option>
-            <option [value]="192">192 kbps</option>
+            @for (b of bitrateOptions; track b) {
+              <option [value]="b">{{ b }} kbps</option>
+            }
           </select>
         </div>
         <div>

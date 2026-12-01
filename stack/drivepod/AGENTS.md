@@ -53,6 +53,13 @@
   the bag it has instead of writing `[]` (the old answer threw away the whole
   rotation, and `syncBagForWatched`'s un-watch re-add pruned it to one entry
   because its throw landed after the array was already emptied in memory).
+  §24 is the shipped-settings contract: `CONFIG_DEFAULTS` (backend) and
+  `SETTINGS_DEFAULTS` (`frontend/src/app/settings-defaults.ts`) must cover the same
+  keys and parse to the same values, the COMPILED backend must call `getConfig` with
+  a key and no second argument, and a wiped scratch `Config` table must make
+  `/api/config` answer the shipped profile (that wipe is the only place the defaults
+  meet the wire — the harness seeds four keys before the module boots, so §4/§5 would
+  otherwise read their own fixtures and call them defaults).
 - **T3 — browser E2E**: open the SPA headless on the queue tab (default),
   paginate to the `🎉 End of queue` sentinel by scrolling the
   `↓ Scroll for more items` element (the `#loadMoreTrigger` in the template
@@ -948,3 +955,32 @@ Side fix: the Settings-tab cookie badge was lying in the hub (see the badge bull
 **The hub's own half of this incident** (the gate's queue: a waiter must die with its caller,
 `exit 143` on signal or on reparenting, and a bounded `YTDGATE_MAX_WAIT_SECS` ceiling → 124)
 lives in the hub repo, because that is where the gate lives.
+
+Last updated: 2026-11-30 (the owner's live profile became the SHIPPED one, so a new
+install or a new hub partition starts on it instead of being hand-tuned after the
+fact). Settings used to have three independent answers: a default string literal at
+each of the ~40 `getConfig` call sites, the same numbers again in the frontend's
+signal initializers, and the `??` fallbacks in the config-load callback — with §10.1's
+`Live value (2026-10-16)` column as a fourth, by then stale on ratio, cluster cap and
+UA. Now: `CONFIG_DEFAULTS` in `server.ts` (exported) is the only table, and `getConfig`
+takes NO default argument, so a call site writing its own or a new key forgetting the
+table is a `tsc` error, not a silent fifth opinion. `getConfig` still writes the row on
+first read, so the table is what a row-less DB runs on and a tuned DB keeps its rows
+(delete a row to re-adopt the shipped value). `frontend/src/app/settings-defaults.ts`
+is the UI mirror: the same 18 exposed keys typed the way `/api/config` returns them,
+`BITRATE_OPTIONS` feeding the dropdown (whose hardcoded list carried a `selected` on
+128 that Angular ignored anyway), and `withSettingsDefaults` as the single place a
+missing key falls back — the per-field `??` chain is gone, which is also why
+`interface Config` moved there. Channels deliberately stayed out of the table: they are
+per-deployment data, and the hub's `family` partition proves the difference (it starts
+on the shipped profile, and its own channel list is its own). The shipped values are
+the owner's: 3-day window, 64 kbps mono, rate limit ON 2 per 6 h, duration filter ON
+15–720 min, shorts tab OFF, shufflebag OFF (ratio 1, cap 4), Chrome/156 X11 UA. T2 §24
+is the contract (**11 assertions**: the two key sets, every value through the
+consumer's own conversion, the string-only rule, the stall knobs vs the compiled
+constants, the bitrate option, the compiled call shapes, the row-less wire answer,
+the seed-on-read, and two `withSettingsDefaults` cases). Measured in the hub image
+(`node` 22 + the backend's generated prisma client — the host's `run-scratch.sh` dies
+with 93 prisma-client `error TS` lines identically before and after this change):
+**246 → 257, exit 0** in that one harness, `tsc` clean, production `ng build` clean →
+`APP_VERSION 1.19.0`.

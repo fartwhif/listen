@@ -242,7 +242,7 @@ After deployment, open **http://hostname-or-ip-address** (or your server's IP).
 ## 🔧 Configuration
 
 All settings are stored in the database and editable in the **Settings** tab:
-- Harvest window (default 7 days)
+- Harvest window (default 3 days)
 - Audio bitrate (32–192 kbps)
 - Mono audio toggle
 - Custom User-Agent

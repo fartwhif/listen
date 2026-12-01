@@ -18,6 +18,7 @@ import {
 } from './stall-guard';
 import { classifyFailure, Outbox, type OpType } from './retry-policy';
 import { AutoplayMode, manualNextMode, manualPrevMode, pickNextTrack } from './autoplay-order';
+import { BITRATE_OPTIONS, SETTINGS_DEFAULTS, withSettingsDefaults, type Config } from './settings-defaults';
 import { Title } from '@angular/platform-browser';
 
 interface Video {
@@ -47,30 +48,6 @@ interface Channel {
   createdAt: string;
 }
 
-interface Config {
-  maxHarvestDays: number;
-  preferredBitrate: number;
-  preferredMono: boolean;
-  autoPurgeDays: number;
-  userAgent: string;
-  hasCookies: boolean;
-  lastPlayedVideoId?: string | null;
-  limitEnabled: boolean;
-  limitVideos: number;
-  limitHours: number;
-  alternativeMetadataEnabled: boolean;
-  scrapeVideosTab: boolean;
-  scrapeStreamsTab: boolean;
-  scrapeShortsTab: boolean;
-  // NEW: DB-backed global duration filter
-  durationFilterEnabled: boolean;
-  minDurationMinutes: number;
-  maxDurationMinutes: number;
-  // NEW: GrabbyTube shufflebag mix
-  grabbyMixEnabled: boolean;
-  grabbyMixRatio: number;
-  grabbyClusterMaxSize: number;
-}
 
 interface ImportResult {
   input: string;
@@ -137,33 +114,38 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   currentTime = signal(0);
   isScrubbing = signal(false);
 
-  // Config
-  maxHarvestDays = signal(7);
-  preferredBitrate = signal(128);
-  preferredMono = signal(false);
-  limitEnabled = signal(false);
-  limitVideos = signal(2);
-  limitHours = signal(6);
-  autoPurgeDays = signal(30);
-  userAgent = signal('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36');
+  // Config — every value starts at SETTINGS_DEFAULTS (see settings-defaults.ts),
+  // which mirrors the backend's CONFIG_DEFAULTS, then /api/config overwrites them.
+  // The form never shows a value the backend would not have chosen itself.
+  maxHarvestDays = signal(SETTINGS_DEFAULTS.maxHarvestDays);
+  preferredBitrate = signal(SETTINGS_DEFAULTS.preferredBitrate);
+  preferredMono = signal(SETTINGS_DEFAULTS.preferredMono);
+  limitEnabled = signal(SETTINGS_DEFAULTS.limitEnabled);
+  limitVideos = signal(SETTINGS_DEFAULTS.limitVideos);
+  limitHours = signal(SETTINGS_DEFAULTS.limitHours);
+  autoPurgeDays = signal(SETTINGS_DEFAULTS.autoPurgeDays);
+  userAgent = signal(SETTINGS_DEFAULTS.userAgent);
   hasCookies = signal(false);
   currentVideoId = signal<string | null>(null);
 
-  // NEW: Alternative metadata fetch method configuration (global + per-tab)
-  alternativeMetadataEnabled = signal(true);
-  scrapeVideosTab = signal(true);
-  scrapeStreamsTab = signal(true);
-  scrapeShortsTab = signal(true);
+  // Alternative metadata fetch method configuration (global + per-tab)
+  alternativeMetadataEnabled = signal(SETTINGS_DEFAULTS.alternativeMetadataEnabled);
+  scrapeVideosTab = signal(SETTINGS_DEFAULTS.scrapeVideosTab);
+  scrapeStreamsTab = signal(SETTINGS_DEFAULTS.scrapeStreamsTab);
+  scrapeShortsTab = signal(SETTINGS_DEFAULTS.scrapeShortsTab);
 
-  // NEW: DB-backed global duration filter (optional, default disabled, max default = 12 hours = 720 minutes)
-  durationFilterEnabled = signal(false);
-  minDurationMinutes = signal(0);
-  maxDurationMinutes = signal(720);
+  // Global duration filter (per-channel overrides live on the channel row)
+  durationFilterEnabled = signal(SETTINGS_DEFAULTS.durationFilterEnabled);
+  minDurationMinutes = signal(SETTINGS_DEFAULTS.minDurationMinutes);
+  maxDurationMinutes = signal(SETTINGS_DEFAULTS.maxDurationMinutes);
 
-  // NEW: GrabbyTube shufflebag mix toggle
-  grabbyMixEnabled = signal(true);
-  grabbyMixRatio = signal(3);
-  grabbyClusterMaxSize = signal(0);
+  // GrabbyTube shufflebag mix
+  grabbyMixEnabled = signal(SETTINGS_DEFAULTS.grabbyMixEnabled);
+  grabbyMixRatio = signal(SETTINGS_DEFAULTS.grabbyMixRatio);
+  grabbyClusterMaxSize = signal(SETTINGS_DEFAULTS.grabbyClusterMaxSize);
+
+  // The bitrate dropdown's choices, from settings-defaults.ts.
+  readonly bitrateOptions = BITRATE_OPTIONS;
 
   // 56K MODEM OPTIMIZATIONS
    lowBandwidthMode = signal(false);
@@ -174,7 +156,7 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
    // SKIP MARKS WATCHED: treat skip-next as if the track finished playing
    skipMarksWatched = signal(false);
 
-  private readonly APP_VERSION = '1.18.0';   // ← bumped for the hung-probe fix (HEAD timeout + single-flight)
+  private readonly APP_VERSION = '1.19.0';   // ← bumped for the shipped settings defaults (settings-defaults.ts mirrors CONFIG_DEFAULTS)
 
   activeTab = signal<'queue' | 'harvest' | 'settings' | 'import' | 'protected' | 'watched'>('queue');
   protectedPlaylist = signal<Video[]>([]);
@@ -370,32 +352,29 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
     // Load config in parallel
     this.http.get<Config>(`${this.apiUrl}/config`).subscribe({
       next: (config) => {
-        this.maxHarvestDays.set(config.maxHarvestDays);
-        this.preferredBitrate.set(config.preferredBitrate);
-        this.preferredMono.set(config.preferredMono);
-        this.limitEnabled.set(config.limitEnabled ?? false);
-        this.limitVideos.set(config.limitVideos ?? 2);
-        this.limitHours.set(config.limitHours ?? 6);
-        this.autoPurgeDays.set(config.autoPurgeDays);
-        this.userAgent.set(config.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36');
+        // One fill for the whole profile: a key the answer omits keeps the shipped
+        // default instead of turning into `undefined` in the form.
+        const s = withSettingsDefaults(config);
+        this.maxHarvestDays.set(s.maxHarvestDays);
+        this.preferredBitrate.set(s.preferredBitrate);
+        this.preferredMono.set(s.preferredMono);
+        this.limitEnabled.set(s.limitEnabled);
+        this.limitVideos.set(s.limitVideos);
+        this.limitHours.set(s.limitHours);
+        this.autoPurgeDays.set(s.autoPurgeDays);
+        this.userAgent.set(s.userAgent);
+        this.alternativeMetadataEnabled.set(s.alternativeMetadataEnabled);
+        this.scrapeVideosTab.set(s.scrapeVideosTab);
+        this.scrapeStreamsTab.set(s.scrapeStreamsTab);
+        this.scrapeShortsTab.set(s.scrapeShortsTab);
+        this.durationFilterEnabled.set(s.durationFilterEnabled);
+        this.minDurationMinutes.set(s.minDurationMinutes);
+        this.maxDurationMinutes.set(s.maxDurationMinutes);
+        this.grabbyMixEnabled.set(s.grabbyMixEnabled);
+        this.grabbyMixRatio.set(s.grabbyMixRatio);
+        this.grabbyClusterMaxSize.set(s.grabbyClusterMaxSize);
         this.hasCookies.set(!!config.hasCookies);
         this.currentVideoId.set(config.lastPlayedVideoId || null);
-
-        // NEW: Load alternative metadata settings
-        this.alternativeMetadataEnabled.set(config.alternativeMetadataEnabled ?? true);
-        this.scrapeVideosTab.set(config.scrapeVideosTab ?? true);
-        this.scrapeStreamsTab.set(config.scrapeStreamsTab ?? true);
-        this.scrapeShortsTab.set(config.scrapeShortsTab ?? true);
-
-        // NEW: Load duration filter settings
-        this.durationFilterEnabled.set(config.durationFilterEnabled ?? false);
-        this.minDurationMinutes.set(config.minDurationMinutes ?? 0);
-        this.maxDurationMinutes.set(config.maxDurationMinutes ?? 720);
-
-        // NEW: Load GrabbyTube shufflebag mix
-        this.grabbyMixEnabled.set(config.grabbyMixEnabled ?? true);
-        this.grabbyMixRatio.set(config.grabbyMixRatio ?? 3);
-        this.grabbyClusterMaxSize.set(config.grabbyClusterMaxSize ?? 0);
 
         // Derive initial playlists from index if already loaded
         if (this.rawIndex().length > 0) {

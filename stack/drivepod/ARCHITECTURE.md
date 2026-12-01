@@ -64,6 +64,7 @@ drivepod/
 │   ├── autoplay-order.ts      # pure queue-advance pick (see §12.3)
 │   ├── stall-guard.ts         # pure playback-liveness + error-attribution decision (see §12.3)
 │   ├── retry-policy.ts        # pure watched/progress outbox policy (see §12.5)
+│   ├── settings-defaults.ts   # pure shipped settings profile + /api/config typing (see §10.1)
 │   ├── app.routes.ts          # single route '' → AppComponent (no auth routes)
 │   ├── app.component.html     # 842-line template, 6 tabs, Tailwind
 │   └── root.component.ts      # <router-outlet />
@@ -82,7 +83,7 @@ Key structural facts:
   components; tabs are `@if (activeTab() === …)` blocks in a single template.
   **There is no login page, no auth guard, no HTTP interceptor** — the router
   has exactly one route (`''` → AppComponent, wildcard redirects to it).
-- **Frontend app version constant**: `1.14.0` (`APP_VERSION` in app.component.ts —
+- **Frontend app version constant**: `1.19.0` (`APP_VERSION` in app.component.ts —
   a console banner only; the bundle hashes are what bust caches).
 
 ---
@@ -505,10 +506,10 @@ Runs every 5 minutes and once at boot. Full sequence:
    temp file).
 5. **Flip `UseAlternateListGetterMethod`** (alternates RSS-first vs
    yt-dlp-first each run — see §7.2).
-6. Read config: `maxHarvestDays` (default 7), `preferredBitrate` (128),
-   `preferredMono`, `autoPurgeDays` (30), rate limit (`limitEnabled`/
-   `limitVideos`/`limitHours`, default off / 2 per 6 h), global duration
-   filter (default off, 0–720 min).
+6. Read config — every value from `CONFIG_DEFAULTS` (§10.1): `maxHarvestDays` (3),
+   `preferredBitrate` (64), `preferredMono` (true), `autoPurgeDays` (30), rate limit
+   (`limitEnabled`/`limitVideos`/`limitHours` — on, 2 per 6 h), global duration
+   filter (on, 15–720 min).
 7. Load **active** channels ordered by `order`; **drop any whose `channelId`
    doesn't start with `UC`** (legacy bad IDs were URLs — they'd 404 every
    harvest).
@@ -550,8 +551,9 @@ Runs every 5 minutes and once at boot. Full sequence:
     `currentVideoId` if it was purged.
 
 Note the live deployment runs a tight profile (`maxHarvestDays=3`,
-`autoPurgeDays=30`, `limitEnabled=true 2 per 6h`, duration 15–720 min,
-64 kbps mono, grabby mix on at ratio 3) — see §10 for the full live values.
+`autoPurgeDays=30`, `limitEnabled=true 2 per 6h`, duration 15–720 min, 64 kbps mono,
+grabby mix **off**) — and since 2026-11-30 that IS the shipped profile (§10.1), so a
+fresh install or a fresh hub partition needs no tuning to match it.
 
 ---
 
@@ -750,8 +752,8 @@ truncation these readers exist to survive. T2 §21 is the gate.
     re-init. Played wins over returned: an id both skipped and proved watched is
     pruned, not rotated to the tail.
 - **Distribute** (after harvest, before auto-purge; skipped when
-  `grabbyMixEnabled=false` — **it is currently ON in the live deployment**,
-  ratio 1, cluster cap 7):
+  `grabbyMixEnabled=false`, which is the shipped default — the ratio and the
+  cluster cap it uses come from §10.1, not from a hardcoded pair here):
   1. **Repair stranded rows FIRST**: any unwatched, unignored grabby row
      timestamped **above** the anchor is re-clustered into the band
      (`clusterTimestamp`). Those timestamps were invented by us, so moving them
@@ -891,28 +893,50 @@ reinit next harvest); grabby-index.json and the MP3s are untouched.
 
 ### 10.1 DB-backed config (Settings tab → `POST /api/config`)
 
-| Key | Default | Live value (2026-10-16) | Meaning |
-|---|---|---|---|
-| `maxHarvestDays` | 7 | **3** | discovery window (pub-date filter also uses this) |
-| `preferredBitrate` | 128 | **64** | MP3 kbps (UI: 32/48/64/96/128/160/192) |
-| `preferredMono` | false | **true** | `-ac 1` in transcode |
-| `autoPurgeDays` | 30 | 30 | auto-purge age cutoff |
-| `userAgent` | Chrome/134 Win | Chrome/153 X11 | yt-dlp `--user-agent` |
-| `cookies` | '' | '' | uploaded/pasted cookies (shared export overrides) |
-| `limitEnabled` | false | **true** | per-channel X-per-Y-hours limit |
-| `limitVideos` | 2 | 2 | X |
-| `limitHours` | 6 | 6 | Y |
-| `alternativeMetadataEnabled` | true | true | enable the yt-dlp tab scrape method |
-| `scrapeVideosTab` | true | true | videos tab |
-| `scrapeStreamsTab` | true | true | streams tab |
-| `scrapeShortsTab` | true | false | shorts tab |
-| `durationFilterEnabled` | false | **true** | global min/max filter |
-| `minDurationMinutes` | 0 | **15** | global min |
-| `maxDurationMinutes` | 720 | 720 | global max |
-| `grabbyMixEnabled` | true | true | shufflebag on/off |
-| `grabbyMixRatio` | 3 | **1** | normal:grabby ratio — drives BOTH parity targets (duration AND item count) in the band (§9) |
-| `grabbyClusterMaxSize` | 0 | **7** | hard cap on grabby items in the 60-min band, counted across runs (0 = unlimited) |
-| `currentVideoId` | '' | w2drTBjfUk0 | last played video (resume target) |
+| Key | Default | Meaning |
+|---|---|---|
+| `maxHarvestDays` | **3** | discovery window (pub-date filter also uses this) |
+| `preferredBitrate` | **64** | MP3 kbps (UI: 32/48/64/96/128/160/192) |
+| `preferredMono` | **true** | `-ac 1` in transcode |
+| `autoPurgeDays` | 30 | auto-purge age cutoff |
+| `userAgent` | **Chrome/156 X11** | yt-dlp `--user-agent` (overwritten by the vault's UA sync on a live install) |
+| `cookies` | '' | uploaded/pasted cookies (shared export overrides) |
+| `limitEnabled` | **true** | per-channel X-per-Y-hours limit |
+| `limitVideos` | 2 | X |
+| `limitHours` | 6 | Y |
+| `alternativeMetadataEnabled` | true | enable the yt-dlp tab scrape method |
+| `scrapeVideosTab` | true | videos tab |
+| `scrapeStreamsTab` | true | streams tab |
+| `scrapeShortsTab` | **false** | shorts tab |
+| `durationFilterEnabled` | **true** | global min/max filter |
+| `minDurationMinutes` | **15** | global min |
+| `maxDurationMinutes` | 720 | global max |
+| `grabbyMixEnabled` | **false** | shufflebag on/off |
+| `grabbyMixRatio` | **1** | normal:grabby ratio — drives BOTH parity targets (duration AND item count) in the band (§9) |
+| `grabbyClusterMaxSize` | **4** | hard cap on grabby items in the 60-min band, counted across runs (0 = unlimited) |
+| `currentVideoId` | '' | last played video (resume target) |
+| `stallWindowMs` | `STALL_WINDOW_MS` (10 min) | download-stall watchdog window (override only; the default IS the constant) |
+| `stallPollMs` | `POLL_INTERVAL_MS` (30 s) | stall-watchdog poll cadence (same) |
+
+**One table, read two ways** (2026-11-30): the values above WERE the owner's live
+profile until they became the shipped ones, which is why the old `Live value
+(2026-10-16)` column is gone — two columns could only ever disagree about who was
+right, and by 2026-11-30 that one was stale three times over (ratio, cluster cap, UA).
+They live in `CONFIG_DEFAULTS` (`server.ts`, exported), which `getConfig` reads
+**with no default argument**: an inline default at a call site, or a new key missing
+from the table, is a `tsc` error instead of a fourth opinion about one setting. A row
+is created from the table the first time a key is read, so this is what a fresh
+install or a fresh hub partition starts on; the row then wins for that DB (delete the
+row to re-adopt the shipped value). `frontend/src/app/settings-defaults.ts` mirrors
+the 18 keys the Settings tab exposes — same numbers, typed the way `/api/config`
+returns them — and the component's bootstrap (`withSettingsDefaults`) keeps a default
+for any key the answer omits, instead of the old per-field `??` that silently turned
+a missing key into `undefined` in the form. T2 §24 compares the two tables key-by-key
+and value-by-value (through the consumers' own `parseInt` / `=== 'true'`
+conversions), proves the compiled backend calls `getConfig` with a key and nothing
+else, and wipes the scratch `Config` table to confirm a row-less database answers
+`/api/config` with exactly this profile. Channels are not here: they are
+per-deployment data on the `Channel` rows.
 
 Per-channel overrides live on the Channel row (`minDuration`/`maxDuration`,
 both null = global; **any override present enables the filter for that
@@ -920,7 +944,10 @@ channel even when the global toggle is off**).
 
 **Dead keys** (still in the live DB, read by no code — leftovers from
 superseded versions): `alternativeMetadataFetchEnabled`,
-`consumedGrabbyIds`, `consumedGrabbySeed`, `onePerHours`, `scrapeTabTypes`.
+`consumedGrabbyIds`, `consumedGrabbySeed`, `onePerHours`, `scrapeTabTypes`. A dead
+key is deliberately NOT in `CONFIG_DEFAULTS`: the table holds exactly what the code
+reads (T2 §24 asserts the two sets are equal), so a dead key in it would read as a
+setting the UI forgot.
 
 ### 10.2 Client-side settings (localStorage, not in DB)
 
@@ -1615,8 +1642,10 @@ headers), and the always-on probe must send it too.
   `grabby-index.json` 1,002 items — 36 point at files that no longer exist
   (their DB rows are ignored; init/resolver/recheck exclude them);
   `shufflebag.json` 966 entries (956 unused).
-- Profile: 3-day harvest window, 30-day auto-purge, 64 kbps mono, 2 videos
-  per channel per 6 h, 15–720 min duration, shorts tab off, grabby mix
-  **on** (ratio 3, cluster cap 3), Chrome/153 UA.
+- Profile (measured 2026-10-16): 3-day harvest window, 30-day auto-purge, 64 kbps
+  mono, 2 videos per channel per 6 h, 15–720 min duration, shorts tab off, grabby
+  mix **on** (ratio 3, cluster cap 3), Chrome/153 UA. The mix is OFF now (ratio 1,
+  cap 4) — and the 2026-11-30 shipped defaults (§10.1) are the non-mix half of this
+  profile, so a fresh install starts on it without copying these numbers by hand.
 
 *End of ARCHITECTURE.md.*

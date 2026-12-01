@@ -1958,6 +1958,124 @@ exec sleep 3600
       && server.scrapeFailureIsAbsentTab(absent23('ERROR: something does not have a tab, deep inside an unrelated message')) === true,
     'word-boundary verdicts');
 }
+
+// ── 24. the shipped settings profile — one table, and the UI agrees with it ──
+// Why this exists: every default used to be a string literal repeated at each
+// `getConfig` call site, and the frontend repeated the SAME numbers a third time in
+// its signal initializers. Three copies of one setting is how a fresh install ends
+// up harvesting 64 kbps mono while its own Settings tab proudly displays 128
+// kbps stereo, and how a later key gets an inline default that quietly disagrees
+// with §10.1. `CONFIG_DEFAULTS` (backend) and `SETTINGS_DEFAULTS`
+// (frontend/src/app/settings-defaults.ts) are now the only two copies — and this
+// section is what keeps them two copies instead of two versions.
+{
+  const FE_SRC = path.join(ROOT, 'frontend/src/app/settings-defaults.ts');
+
+  // The compiled backend's OWN export, not a re-parse of its source.
+  const table = server.CONFIG_DEFAULTS;
+  const ts24 = require(path.join(ROOT, 'frontend/node_modules/typescript/lib/typescript.js'));
+  const js24 = ts24.transpileModule(fs.readFileSync(FE_SRC, 'utf8'), {
+    compilerOptions: { module: ts24.ModuleKind.ESNext, target: ts24.ScriptTarget.ES2022 },
+    fileName: FE_SRC
+  }).outputText;
+  const tmp24 = fs.mkdtempSync(path.join(os.tmpdir(), 'settings-defaults-'));
+  const tmpFile24 = path.join(tmp24, 'settings-defaults.mjs');
+  fs.writeFileSync(tmpFile24, js24);
+  const { SETTINGS_DEFAULTS, BITRATE_OPTIONS, withSettingsDefaults } = await import(tmpFile24);
+  fs.rmSync(tmp24, { recursive: true, force: true });
+
+  // Keys the backend owns but the Settings tab never shows: the uploaded cookie
+  // blob, the resume target, and the two stall-knobs the watchdog reads.
+  const BACKEND_ONLY = ['cookies', 'currentVideoId', 'stallWindowMs', 'stallPollMs'];
+  const uiKeys = Object.keys(SETTINGS_DEFAULTS);
+  t('defaults: the two tables cover the same keys (plus the four the UI never shows)',
+    JSON.stringify(Object.keys(table).sort()) ===
+      JSON.stringify([...uiKeys, ...BACKEND_ONLY].sort()),
+    `backend=${Object.keys(table).sort().join(',')} ui=${uiKeys.sort().join(',')}`);
+
+  // Value-by-value, through the SAME conversions the consumers use (parseInt for
+  // the numbers, `=== 'true'` for the flags) — so a '0720'-style typo or a stray
+  // space in the UA string is caught, not waved through by a loose compare.
+  const mismatches = [];
+  for (const [k, want] of Object.entries(SETTINGS_DEFAULTS)) {
+    const raw = table[k];
+    const got = typeof want === 'boolean' ? raw === 'true' : (k === 'userAgent' ? raw : Number(raw));
+    if (got !== want) mismatches.push(`${k}: ui=${JSON.stringify(want)} backend=${JSON.stringify(raw)}`);
+  }
+  t('defaults: every UI setting parses to exactly the value the form shows',
+    mismatches.length === 0, mismatches.join(' | '));
+  t('defaults: every row-default is a string (a row is text; a number here means the table drifted)',
+    Object.values(table).every(v => typeof v === 'string'), JSON.stringify(table).slice(0, 200));
+  // The stall knobs name the watchdog's own constants, so an override and the value
+  // it defaults to cannot drift: evaluate the COMPILED constant expressions and
+  // compare, rather than trusting the comment that says they match.
+  const compiled24 = fs.readFileSync(path.join(ROOT, 'backend/dist/server.js'), 'utf8');
+  const constOf24 = (name) => {
+    const m = compiled24.match(new RegExp(`const ${name} = ([^;]+);`));
+    return m ? Number(Function(`return (${m[1]})`)()) : NaN;
+  };
+  t('defaults: stallWindowMs / stallPollMs equal the watchdog constants they override',
+    Number(table.stallWindowMs) === constOf24('STALL_WINDOW_MS')
+      && Number(table.stallPollMs) === constOf24('POLL_INTERVAL_MS')
+      && Number(table.stallWindowMs) > 0 && Number(table.stallPollMs) >= 250,
+    `table=${table.stallWindowMs}/${table.stallPollMs} constants=${constOf24('STALL_WINDOW_MS')}/${constOf24('POLL_INTERVAL_MS')}`);
+  t('defaults: the shipped bitrate is a choice the dropdown offers',
+    BITRATE_OPTIONS.includes(SETTINGS_DEFAULTS.preferredBitrate) &&
+      JSON.stringify(BITRATE_OPTIONS) === JSON.stringify([32, 48, 64, 96, 128, 160, 192]),
+    `options=${BITRATE_OPTIONS.join(',')} default=${SETTINGS_DEFAULTS.preferredBitrate}`);
+
+  // The compiled artifact is the thing that runs, so check THE CALLS, not the
+  // source text: an inline default would mean a second answer to the same question
+  // (and a row seeded from the table disagreeing with what that call would return).
+  const twoArg = compiled24.match(/getConfig\(\s*(["'])[^"']+\1\s*,/g) || [];
+  t('compiled backend: no getConfig call carries its own default (the table is the only answer)',
+    twoArg.length === 0, twoArg.join(' | '));
+  const callKeys = [...new Set([...compiled24.matchAll(/getConfig\(\s*(["'])([^"']+)\1\s*\)/g)].map(m => m[2]))].sort();
+  t('compiled backend: every key it reads is in the table, and every table row is read somewhere',
+    JSON.stringify(callKeys) === JSON.stringify(Object.keys(table).sort()),
+    `calls=${callKeys.join(',')}`);
+
+  // The honest end-to-end proof: with no rows at all, the live route answers THIS
+  // profile. The boot seed above deliberately pins maxHarvestDays/duration knobs
+  // for §4/§5's own assertions, so this wipe + re-read is the only place the
+  // shipped values meet the wire.
+  const wipe = [...Object.keys(table), 'nonexistentKey'];
+  await prisma.config.deleteMany({ where: { key: { in: wipe } } });
+  const fresh = await (await fetch('http://127.0.0.1:3000/api/config')).json();
+  const diff24 = [];
+  for (const [k, want] of Object.entries(SETTINGS_DEFAULTS)) {
+    if (fresh[k] !== want) diff24.push(`${k}: got ${JSON.stringify(fresh[k])} want ${JSON.stringify(want)}`);
+  }
+  t('a row-less database answers /api/config with the shipped profile (defaults reach the wire)',
+    diff24.length === 0 && typeof fresh.hasCookies === 'boolean' && fresh.lastPlayedVideoId === null,
+    `${diff24.join(' | ')} | ${JSON.stringify(fresh).slice(0, 240)}`);
+  // Exactly the keys that one read touches get a row: the 18 the Settings tab
+  // exposes plus the two it reads to answer (the cookie blob, the resume target).
+  const touched24 = [...uiKeys, 'cookies', 'currentVideoId'].sort();
+  const seeded24 = await prisma.config.findMany({ where: { key: { in: touched24 } } });
+  t('reading a missing key SEEDS its row from the table (a default is written, never recomputed)',
+    JSON.stringify(seeded24.map(r => r.key).sort()) === JSON.stringify(touched24) &&
+      seeded24.every(r => r.value === table[r.key]),
+    `${seeded24.length}/${touched24.length}: ${seeded24.map(r => `${r.key}=${r.value}`).join(' ').slice(0, 200)}`);
+
+  // The bootstrap helper the component uses for the whole profile.
+  const full24 = withSettingsDefaults(SETTINGS_DEFAULTS);
+  t('fill: a complete server answer is taken as-is',
+    JSON.stringify(full24) === JSON.stringify(SETTINGS_DEFAULTS));
+  const partial24 = withSettingsDefaults({ maxHarvestDays: 9, userAgent: null, scrapeShortsTab: true });
+  t('fill: an omitted or null key keeps the shipped default instead of becoming undefined',
+    partial24.maxHarvestDays === 9 && partial24.scrapeShortsTab === true &&
+      partial24.preferredBitrate === SETTINGS_DEFAULTS.preferredBitrate &&
+      partial24.userAgent === SETTINGS_DEFAULTS.userAgent &&
+      Object.values(partial24).every(v => v !== undefined),
+    JSON.stringify(partial24).slice(0, 240));
+
+  // §4/§5's own windows are restored so a re-run of the earlier sections in the
+  // same process would read what they wrote rather than the shipped defaults.
+  for (const [k, v] of Object.entries({
+    maxHarvestDays: '7', durationFilterEnabled: 'false', minDurationMinutes: '0', maxDurationMinutes: '720'
+  })) await setCfg(k, v);
+}
 await prisma.$disconnect();
 console.log(fail === 0 ? `\nT2 PASS — ${pass} assertions\n` : `\nT2 FAIL — ${fail}/${pass + fail} failed\n`);
 process.exit(fail === 0 ? 0 : 1);

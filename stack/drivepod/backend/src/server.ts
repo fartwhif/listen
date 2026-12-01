@@ -154,6 +154,9 @@ const SHUFFLEBAG_TEMP_PATH = path.join(CACHE_DIR, 'shufflebag.tmp.json');
 const GRABBY_CHANNEL_ID = 'UCGrabbyTube';
 
 const prisma = new PrismaClient();
+// The RSS fetch identity is fixed here on purpose: it is NOT the Settings-tab UA
+// (CONFIG_DEFAULTS.userAgent below), which only reaches yt-dlp and is overwritten
+// by the browser's own UA on a live install. The feed wants a stable identity.
 const parser = new Parser({
   requestOptions: {
     headers: {
@@ -423,12 +426,53 @@ let harvestStatus = {
   lastUpdate: null as string | null
 };
 
+// === CONFIG DEFAULTS ===
+// Every settings key the code reads lives in this table ONCE. `getConfig` takes no
+// default argument, so a new key missing from here — or a call site trying to hand
+// its own inline default — fails `tsc` instead of shipping a value that quietly
+// disagrees with the Settings tab and with §10.1. A row is written the first time a
+// key is read (below), so THIS is what a brand-new install or a fresh hub partition
+// starts with; the row then wins for the life of that DB.
+// 2026-11-30: these are the values the owner's deployment was actually running (a
+// 3-day window, 64k mono, rate limit ON at 2 per 6 h, duration filter ON at
+// 15–720 min, shorts tab off, shufflebag off). Channels are per-deployment data and
+// deliberately not here. `stallWindowMs`/`stallPollMs` name the watchdog constants
+// so an override and its default cannot drift apart.
+// frontend/src/app/settings-defaults.ts mirrors this for the UI bootstrap; T2 §24
+// locks the two together and proves a row-less DB answers /api/config with it.
+export const CONFIG_DEFAULTS = {
+  maxHarvestDays: '3',
+  preferredBitrate: '64',
+  preferredMono: 'true',
+  autoPurgeDays: '30',
+  userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
+  cookies: '',
+  currentVideoId: '',
+  limitEnabled: 'true',
+  limitVideos: '2',
+  limitHours: '6',
+  alternativeMetadataEnabled: 'true',
+  scrapeVideosTab: 'true',
+  scrapeStreamsTab: 'true',
+  scrapeShortsTab: 'false',
+  durationFilterEnabled: 'true',
+  minDurationMinutes: '15',
+  maxDurationMinutes: '720',
+  grabbyMixEnabled: 'false',
+  grabbyMixRatio: '1',
+  grabbyClusterMaxSize: '4',
+  stallWindowMs: String(STALL_WINDOW_MS),
+  stallPollMs: String(POLL_INTERVAL_MS)
+};
+
+export type ConfigKey = keyof typeof CONFIG_DEFAULTS;
+
 // === CONFIG HELPERS ===
-async function getConfig(key: string, defaultValue: string): Promise<string> {
+async function getConfig(key: ConfigKey): Promise<string> {
   const config = await prisma.config.findUnique({ where: { key } });
   if (!config) {
-    await prisma.config.create({ data: { key, value: defaultValue } });
-    return defaultValue;
+    await prisma.config.create({ data: { key, value: CONFIG_DEFAULTS[key] } });
+    return CONFIG_DEFAULTS[key];
   }
   return config.value;
 }
@@ -439,7 +483,7 @@ async function setConfig(key: string, value: string) {
 
 // === COOKIE HELPERS ===
 async function getCookies(): Promise<string> {
-  return await getConfig('cookies', '');
+  return await getConfig('cookies');
 }
 
 async function writeTempCookiesFile() {
@@ -1384,13 +1428,13 @@ export function planGrabbyFill(input: GrabbyFillInput): GrabbyFillPlan {
  * for why duration parity alone collapses a cluster to one or two items.
  */
 export async function distributeGrabbyItems(): Promise<void> {
-  const grabbyEnabled = (await getConfig('grabbyMixEnabled', 'true')) === 'true';
+  const grabbyEnabled = (await getConfig('grabbyMixEnabled')) === 'true';
   if (!grabbyEnabled) {
     console.log(`⏭️ [ShuffleBag] GrabbyTube mix disabled — skipping distribution`);
     return;
   }
 
-  const targetRatio = parseFloat(await getConfig('grabbyMixRatio', '3')); // normal:grabby
+  const targetRatio = parseFloat(await getConfig('grabbyMixRatio')); // normal:grabby
   if (targetRatio <= 0) {
     console.log(`⏭️ [ShuffleBag] Invalid grabbyMixRatio (${targetRatio}) — skipping`);
     return;
@@ -1399,7 +1443,7 @@ export async function distributeGrabbyItems(): Promise<void> {
   // Optional cap on grabby items in the cluster band. Applies across runs, not
   // just one: the 5-min cron re-distributes constantly, so a per-run cap let a
   // single cluster grow well past it. 0 = no limit.
-  const clusterMaxSize = parseInt(await getConfig('grabbyClusterMaxSize', '0')) || 0;
+  const clusterMaxSize = parseInt(await getConfig('grabbyClusterMaxSize')) || 0;
 
   // Ensure GrabbyTube channel exists
   await prisma.channel.upsert({
@@ -1758,9 +1802,9 @@ async function getRssFeedWithCache(channelId: string): Promise<{ items: any[], c
   const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
   const cacheFile = path.join(RSS_CACHE_DIR, `${channelId}.xml`);
   const timestamp = logTimestamp();
-  const maxDays = parseInt(await getConfig('maxHarvestDays', '7'));
+  const maxDays = parseInt(await getConfig('maxHarvestDays'));
 
-  const altEnabled = (await getConfig('alternativeMetadataEnabled', 'true')) === 'true';
+  const altEnabled = (await getConfig('alternativeMetadataEnabled')) === 'true';
   if (!UseAlternateListGetterMethod || !altEnabled) {
     // Normal flow (RSS first, then alternative, then cache)
     try {
@@ -2021,15 +2065,15 @@ async function performIgnoreSweep(channelId: string) {
 
 // === ALTERNATIVE METHOD (updated to respect global + per-tab toggles) ===
 async function getLatestVideosAlternative(channelId: string, maxDays: number, includeIgnored: boolean = false): Promise<any[]> {
-  const altEnabled = (await getConfig('alternativeMetadataEnabled', 'true')) === 'true';
+  const altEnabled = (await getConfig('alternativeMetadataEnabled')) === 'true';
   if (!altEnabled) {
     console.log(`🔧 [Alternative] Disabled globally for ${channelId}`);
     return [];
   }
 
-  const useVideos = (await getConfig('scrapeVideosTab', 'true')) === 'true';
-  const useStreams = (await getConfig('scrapeStreamsTab', 'true')) === 'true';
-  const useShorts = (await getConfig('scrapeShortsTab', 'true')) === 'true';
+  const useVideos = (await getConfig('scrapeVideosTab')) === 'true';
+  const useStreams = (await getConfig('scrapeStreamsTab')) === 'true';
+  const useShorts = (await getConfig('scrapeShortsTab')) === 'true';
 
   console.log(`🔧 Alternative tabs for ${channelId}: videos=${useVideos}, streams=${useStreams}, shorts=${useShorts}`);
 
@@ -2101,7 +2145,7 @@ export async function fillMissingMetadata(item: any): Promise<any> {
 
 async function getBaseYtDlpCommand(): Promise<string> {
   const cookies = await getCookies();
-  const userAgent = await getConfig('userAgent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36');
+  const userAgent = await getConfig('userAgent');
 
   let cookieFlag = '';
   const cookieFile = effectiveCookiesFile();
@@ -2150,8 +2194,8 @@ export async function downloadAndProcessVideo(
 
     // Stall budget is hot-configurable (default 10 min) so it can be tuned
     // without a rebuild — and driven to sub-second values in the scratch tests.
-    const dlStallWindowMs = Math.max(1, parseInt(await getConfig('stallWindowMs', String(STALL_WINDOW_MS)), 10) || STALL_WINDOW_MS);
-    const dlPollMs = Math.max(250, parseInt(await getConfig('stallPollMs', String(POLL_INTERVAL_MS)), 10) || POLL_INTERVAL_MS);
+    const dlStallWindowMs = Math.max(1, parseInt(await getConfig('stallWindowMs'), 10) || STALL_WINDOW_MS);
+    const dlPollMs = Math.max(250, parseInt(await getConfig('stallPollMs'), 10) || POLL_INTERVAL_MS);
     await safeExecWithStallWatchdog(downloadCmd, `yt-dlp download ${videoId}`, videoDir, { stallWindowMs: dlStallWindowMs, pollMs: dlPollMs });
 
     let raw = path.join(videoDir, `${videoId}.webm`);
@@ -2651,7 +2695,7 @@ function writeMemberProgress(userHeader: string | string[] | undefined, progress
 
 export async function isFilteredOutByPubDate(item: any): Promise<boolean> {
   if (item.pubDate) {
-    const maxDays = parseInt(await getConfig('maxHarvestDays', '7'));
+    const maxDays = parseInt(await getConfig('maxHarvestDays'));
     let publishedAt = new Date(item.pubDate);
     const ageMs = Date.now() - publishedAt.getTime();
     if (ageMs < 0) publishedAt = new Date();
@@ -2661,9 +2705,9 @@ export async function isFilteredOutByPubDate(item: any): Promise<boolean> {
 }
 export async function isFilteredOutByDuration(item: any, channel?: any): Promise<boolean> {
   if (item.duration) {
-    const durationFilterEnabled = (await getConfig('durationFilterEnabled', 'false')) === 'true';
-    const globalMin = parseInt(await getConfig('minDurationMinutes', '0'));
-    const globalMax = parseInt(await getConfig('maxDurationMinutes', '720'));
+    const durationFilterEnabled = (await getConfig('durationFilterEnabled')) === 'true';
+    const globalMin = parseInt(await getConfig('minDurationMinutes'));
+    const globalMax = parseInt(await getConfig('maxDurationMinutes'));
 
     // Per-channel overrides: null = use global, set = override that field
     const channelMin = channel?.minDuration ?? globalMin;
@@ -2747,7 +2791,7 @@ export async function ignoreVideo(videoInfo: {
       }
     }
 
-    const currentVideoId = await getConfig('currentVideoId', '');
+    const currentVideoId = await getConfig('currentVideoId');
     if (currentVideoId === videoId) {
       await setConfig('currentVideoId', '');
       console.log(`🧹 [ignoreVideo] Cleared currentVideoId (was ignored)`);
@@ -2877,20 +2921,20 @@ export async function harvestAndPurge() {
       UseAlternateListGetterMethod = true;
     }
 
-    const maxDays = parseInt(await getConfig('maxHarvestDays', '7'));
-    const preferredBitrate = parseInt(await getConfig('preferredBitrate', '128'));
-    const preferredMono = (await getConfig('preferredMono', 'false')) === 'true';
-    const autoPurgeDays = parseInt(await getConfig('autoPurgeDays', '30'));
+    const maxDays = parseInt(await getConfig('maxHarvestDays'));
+    const preferredBitrate = parseInt(await getConfig('preferredBitrate'));
+    const preferredMono = (await getConfig('preferredMono')) === 'true';
+    const autoPurgeDays = parseInt(await getConfig('autoPurgeDays'));
 
-    // NEW: X videos per Y hours rate limit (default: OFF, 2 videos per 6 hours)
-    const limitEnabled = (await getConfig('limitEnabled', 'false')) === 'true';
-    const limitVideos = parseInt(await getConfig('limitVideos', '2'));
-    const limitHours = parseInt(await getConfig('limitHours', '6'));
+    // NEW: X videos per Y hours rate limit (shipped default: ON, 2 videos per 6 h)
+    const limitEnabled = (await getConfig('limitEnabled')) === 'true';
+    const limitVideos = parseInt(await getConfig('limitVideos'));
+    const limitHours = parseInt(await getConfig('limitHours'));
 
-    // NEW: DB-backed global duration filter (optional, default disabled, max default = 12 hours = 720 minutes)
-    const durationFilterEnabled = (await getConfig('durationFilterEnabled', 'false')) === 'true';
-    const minDurationMinutes = parseInt(await getConfig('minDurationMinutes', '0'));
-    const maxDurationMinutes = parseInt(await getConfig('maxDurationMinutes', '720'));
+    // NEW: DB-backed global duration filter (shipped default: ON, 15–720 minutes)
+    const durationFilterEnabled = (await getConfig('durationFilterEnabled')) === 'true';
+    const minDurationMinutes = parseInt(await getConfig('minDurationMinutes'));
+    const maxDurationMinutes = parseInt(await getConfig('maxDurationMinutes'));
 
     const channels = await prisma.channel.findMany({ where: { active: true }, orderBy: { order: 'asc' } });
     // Skip channels with invalid channel IDs (URLs, handles, etc.)
@@ -3141,7 +3185,7 @@ export async function harvestAndPurge() {
       await updateIndexFile();
     }
     
-    const currentVideoId = await getConfig('currentVideoId', '');
+    const currentVideoId = await getConfig('currentVideoId');
     if (currentVideoId && oldVideos.some(v => v.videoId === currentVideoId)) {
       await setConfig('currentVideoId', '');
       console.log(`🧹 Cleared currentVideoId because it was auto-purged`);
@@ -3174,11 +3218,11 @@ app.get('/api/harvest-status', (_, res) => {
 });
 
 app.get('/api/config', async (_, res) => {
-  const maxHarvestDays = await getConfig('maxHarvestDays', '7');
-  const preferredBitrate = await getConfig('preferredBitrate', '128');
-  const preferredMono = await getConfig('preferredMono', 'false');
-  const autoPurgeDays = await getConfig('autoPurgeDays', '30');
-  const userAgent = await getConfig('userAgent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36');
+  const maxHarvestDays = await getConfig('maxHarvestDays');
+  const preferredBitrate = await getConfig('preferredBitrate');
+  const preferredMono = await getConfig('preferredMono');
+  const autoPurgeDays = await getConfig('autoPurgeDays');
+  const userAgent = await getConfig('userAgent');
   // The badge must answer "does harvest have cookies?", which in the hub means the
   // vault's exported jar (COOKIES_FILE), not the `cookies` config row — that row is
   // only what a standalone install uploaded. Reading the row alone showed "No
@@ -3186,25 +3230,25 @@ app.get('/api/config', async (_, res) => {
   const cookieContent = await getCookies();
   const cookieFileInUse = effectiveCookiesFile();
 
-  const limitEnabled = await getConfig('limitEnabled', 'false');
-  const limitVideos = await getConfig('limitVideos', '2');
-  const limitHours = await getConfig('limitHours', '6');
-  const currentVideoId = await getConfig('currentVideoId', '');
+  const limitEnabled = await getConfig('limitEnabled');
+  const limitVideos = await getConfig('limitVideos');
+  const limitHours = await getConfig('limitHours');
+  const currentVideoId = await getConfig('currentVideoId');
 
-  const alternativeMetadataEnabled = await getConfig('alternativeMetadataEnabled', 'true');
-  const scrapeVideosTab = await getConfig('scrapeVideosTab', 'true');
-  const scrapeStreamsTab = await getConfig('scrapeStreamsTab', 'true');
-  const scrapeShortsTab = await getConfig('scrapeShortsTab', 'true');
+  const alternativeMetadataEnabled = await getConfig('alternativeMetadataEnabled');
+  const scrapeVideosTab = await getConfig('scrapeVideosTab');
+  const scrapeStreamsTab = await getConfig('scrapeStreamsTab');
+  const scrapeShortsTab = await getConfig('scrapeShortsTab');
 
   // NEW: DB-backed global duration filter
-  const durationFilterEnabled = await getConfig('durationFilterEnabled', 'false');
-  const minDurationMinutes = await getConfig('minDurationMinutes', '0');
-  const maxDurationMinutes = await getConfig('maxDurationMinutes', '720');
+  const durationFilterEnabled = await getConfig('durationFilterEnabled');
+  const minDurationMinutes = await getConfig('minDurationMinutes');
+  const maxDurationMinutes = await getConfig('maxDurationMinutes');
 
   // NEW: GrabbyTube shufflebag mix
-  const grabbyMixEnabled = await getConfig('grabbyMixEnabled', 'true');
-  const grabbyMixRatio = await getConfig('grabbyMixRatio', '3');
-  const grabbyClusterMaxSize = await getConfig('grabbyClusterMaxSize', '0');
+  const grabbyMixEnabled = await getConfig('grabbyMixEnabled');
+  const grabbyMixRatio = await getConfig('grabbyMixRatio');
+  const grabbyClusterMaxSize = await getConfig('grabbyClusterMaxSize');
 
   res.json({
     maxHarvestDays: parseInt(maxHarvestDays),
@@ -3368,7 +3412,7 @@ app.delete('/api/channels/:channelId', async (req, res) => {
     });
     console.log(`   ✅ Deleted ${deletedVideos.count} video records (grabby items preserved)`);
 
-    const currentVideoId = await getConfig('currentVideoId', '');
+    const currentVideoId = await getConfig('currentVideoId');
     if (currentVideoId && videoIds.includes(currentVideoId)) {
       await setConfig('currentVideoId', '');
       console.log(`   🧹 Cleared stale currentVideoId → ${currentVideoId} (channel deleted)`);
@@ -3619,8 +3663,8 @@ async function importSingleVideo(
     console.log(`[IMPORT] Cache files missing for ${videoId} — downloading`);
   }
 
-  const preferredBitrate = parseInt(await getConfig('preferredBitrate', '128'));
-  const preferredMono = (await getConfig('preferredMono', 'false')) === 'true';
+  const preferredBitrate = parseInt(await getConfig('preferredBitrate'));
+  const preferredMono = (await getConfig('preferredMono')) === 'true';
 
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const videoInfo = {
@@ -3893,7 +3937,7 @@ app.patch('/api/video/:videoId/progress', async (req, res) => {
     });
 
     if (result.count === 0) {
-      const currentId = await getConfig('currentVideoId', '');
+      const currentId = await getConfig('currentVideoId');
       if (currentId === videoId) {
         await setConfig('currentVideoId', '');
         console.log(`🧹 Cleared stale currentVideoId → ${videoId} no longer exists`);
@@ -3959,7 +4003,7 @@ app.patch('/api/video/:videoId/watched', async (req, res) => {
 
 
 app.get('/api/player/current', async (_, res) => {
-  const videoId = await getConfig('currentVideoId', '');
+  const videoId = await getConfig('currentVideoId');
   res.json({ videoId: videoId || null });
 });
 

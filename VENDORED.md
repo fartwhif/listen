@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `aa8db2febd7812b61657042466578254825d8d4f` (2026-11-30) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `73c4c8724c7e213cd920a4db7b52889ca91f9737` (2026-11-30) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `b1c27088e3e7ce91c2812a8d2d630bf79ab0c7de` (2026-11-18) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `a310334e6ddcdde49bba71bc30555b6903462958` (2026-11-18) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -40,7 +40,40 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ aa8db2febd
+## `stack/drivepod/` — DrivePod @ 73c4c8724c
+
+> **2026-11-30 re-vendor (aa8db2fe → 73c4c8724c).** One upstream commit: the owner's live
+> profile became the SHIPPED default profile. Backend `CONFIG_DEFAULTS` (exported) is now
+> the only table of defaults and `getConfig(key)` takes no second argument, so a call site
+> writing its own default or a new key missing the table is a `tsc` error; the frontend
+> gained `src/app/settings-defaults.ts` (`SETTINGS_DEFAULTS`, `interface Config`,
+> `BITRATE_OPTIONS`, `withSettingsDefaults`) and `APP_VERSION` 1.18.0 → 1.19.0. Channels
+> deliberately stay out of the table — they are per-deployment data.
+> **`git merge-file` produced BOTH files CLEAN — 0 conflicts** (upstream rewrote the config
+> defaults, the signal initializers and the config-load fallbacks; the hub patches are the
+> mount-prefix derivation and the cookie/URL/env gates elsewhere). Patch set **unchanged in
+> content**: vendored-vs-pin sorted non-blank added/removed line-SETS identical at both
+> pins — `server.ts`: the 118 hub lines md5 `dab04ce5…` added over 13 upstream lines md5
+> `bde575bf…` removed, 11 hunks at DEFAULT context either way; `app.component.ts`: the 23
+> hub lines md5 `b9722d3b…` added over 9 upstream lines md5 `fbb0c9c8…` removed, 9 hunks
+> either way. `app.component.html`, `AGENTS.md` (`0c6fedd3…`), `ARCHITECTURE.md`
+> (`00a40fcc…`), `README.md` (`c7274825…`), `tests/pure-logic.test.mjs` (`88e5dcd9…`) and
+> the new `frontend/src/app/settings-defaults.ts` (`4ffee8da…`) are byte-copies of the pin
+> (`cmp`-identical); the merged `server.ts` is `a34935d8…` and the merged
+> `app.component.ts` `93d71e39…`. **The pin needs an image rebuild for BOTH halves**:
+> `COPY stack/drivepod/backend/ ./` + `COPY stack/drivepod/backend/src` bake `server.ts`,
+> and `COPY stack/drivepod/frontend/ ./` feeds `frontend-builder`, so this is the first
+> drivepod re-vendor since 11-23 that changes the served SPA bundle
+> (`/var/www/drivepod/main-HOYFYEUH.js`, `APP_VERSION 1.19.0`). The vendored
+> `AGENTS.md`/`ARCHITECTURE.md`/`README.md`/`tests/` do not reach the image.
+> Verified after deploy: the baked `backend/dist/server.js` answers `/api/config` with the
+> shipped profile from a **row-less** DB — a brand-new `hub partition add zzdef` booted with
+> 0 Config rows, reported 3-day window / 64 kbps mono / limits ON 2-per-6 h / duration
+> 15-720 ON / shorts OFF / mix OFF (ratio 1, cap 4), and seeded exactly 20 rows on that one
+> read (`family`, created before this change, keeps its own tuned rows untouched: 7 days,
+> 128 kbps stereo, mix ON ratio 3 cap 0). Vendored T2 §24 runs in-image (staging `tests/` +
+> `frontend/src`, which the image does not bake): **257 assertions, exit 0**. Platform suite
+> with `LISTEN_TEST_NGINX=1`: **356 pass**.
 
 > **2026-11-30 re-vendor (fd127526 → aa8db2febd).** One upstream commit, a follow-up to
 > the one below: `scrapeTab`'s new failure accounting counted yt-dlp's
