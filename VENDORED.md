@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `d2c2de298273e573dc91aeee3d1c87a05eae1157` (2026-12-01) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `0ba9e2b2d9486cac1e1c8843e538ab62baaecc8e` (2026-12-01) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -40,7 +40,33 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ d2c2de2
+## `stack/drivepod/` — DrivePod @ 0ba9e2b
+> **2026-12-01 re-vendor (`d2c2de2` → `0ba9e2b`).** Merged PR #8 (dependabot) — only its
+> **backend half**, installed as a linear fast-forward on main. The range moves exactly two
+> files, both **byte-copies of the pin** that carry no hub patch: `backend/package.json`
+> (`cdc465bb…`) and `backend/package-lock.json` (`92eec9e9…`). Dependabot's resolved set:
+> body-parser 1.20.9 (CVE-2026-111181), express 4.22.3, compression 1.8.2, multer 2.5.0,
+> qs 6.16.2, proxy-addr 2.0.8, and node-cron 3 → 4.6.0 (uuid 8 leaves the tree; node-cron now
+> ships its own types). `git merge-file` was not needed — the patched `server.ts` (blob
+> `c1ed5674…`) and `app.component.ts` (`bc58f4ae…`) have **identical upstream blobs at both
+> pins**, so the patch set is unchanged: the same `server.ts` 118 hub lines (adds md5
+> `3882d061…`) over 13 upstream (`bde575bf…`) and `app.component.ts` 23 (`b9722d3b…`) over 9
+> (`fbb0c9c8…`), 11 and 9 hunks at default context at both pins. **Rebuild owed for the backend
+> only**: `COPY stack/drivepod/backend/package*.json` feeds `drivepod-build`'s `npm ci`, which
+> now installs the bumped deps and recompiles the (unchanged) `server.ts`; `frontend-builder` is
+> untouched, so the served SPA stays `main-XFY34THK.js` (`APP_VERSION 1.19.0`). Verified the
+> dependabot set: `npm ci` + `prisma generate` + `tsc --noEmit` all rc 0 on **both** node:20
+> (npm 10.8.2) and node:22 (npm 10.9.9), node-cron 4 keeps the `schedule(expr, fn, opts?)`
+> default-export shape `server.ts` uses (smoke-tested against the real package), and T2 passes
+> 257/257 against it. PR #8's **frontend half was dropped, not vendored**: it bumped only
+> `@angular/cli` → `^22.3.0`, which re-derives the exact unsatisfiable Angular peer skew
+> `7689974` just repaired (`npm ci` ERESOLVEs: `peer @angular/compiler@"21.2.8"` vs the locked
+> 21.2.20) and needs node ≥ 22.22.3 + TypeScript 6.x on node:20 — the vendored
+> `frontend/package*.json` is therefore byte-identical to main and unchanged here. The merge also
+> rewrote main's own tip `d2c2de2` (a web-UI edit authored with the account's real email) to a
+> metadata-identical `02cd316`; `7689974` and `73c4c87` below stay citable (unchanged ancestors),
+> `d2c2de2` is now dead upstream.
+
 > **2026-12-01 re-vendor (`76899743f3` → `d2c2de2`).** One upstream commit —
 > *"Revise security policy and supported versions"* — a new `SECURITY.md` and nothing
 > else: no code, no manifest. `SECURITY.md` was copied in as a byte copy of the pin
