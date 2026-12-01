@@ -628,3 +628,146 @@ select {
 }
 
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* Tunester evidence (Sources) */
+.sources-modal-content {
+  max-width: 900px;
+}
+
+#sources-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 20px;
+}
+
+#sources-summary {
+  font-size: 0.8rem;
+  color: #888;
+}
+
+.src-run {
+  border: 1px solid #2a2a35;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  background: #12121a;
+}
+
+.src-run-head {
+  font-size: 0.95rem;
+  color: #ddd;
+  margin-bottom: 4px;
+}
+
+.src-item {
+  border: 1px solid #2a2a35;
+  border-left: 3px solid #333;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+/* The verdict is the point of the panel, so its colour is the row's border. */
+.src-delivered { border-left-color: #44d46b; }
+.src-rejected { border-left-color: #ff6b6b; }
+.src-failed { border-left-color: #c9a227; }
+
+/* Which row became this track's file (the delivered copy or a manual pick). */
+.src-current {
+  background: rgba(68, 212, 107, 0.06);
+}
+
+.src-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.src-result {
+  font-family: 'Courier New', monospace;
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+  color: #aaa;
+  border: 1px solid #2f2f3a;
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+.src-name {
+  color: #ccc;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.src-from {
+  color: #888;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.src-why {
+  color: #bbb;
+  font-size: 0.8rem;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+
+.src-facts {
+  color: #777;
+  font-size: 0.72rem;
+  font-family: 'Courier New', monospace;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+
+.src-na { color: #555; }
+
+/* Answer provenance: which service answered, asked or read, how old. */
+.src-answers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.src-answer {
+  font-size: 0.68rem;
+  font-family: 'Courier New', monospace;
+  color: #777;
+  background: #12121a;
+  border: 1px solid #26262f;
+  border-radius: 4px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
+.src-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.src-size {
+  font-size: 0.72rem;
+  color: #888;
+  font-family: 'Courier New', monospace;
+  white-space: nowrap;
+}
+
+/* A native player issues its own Range requests, which is what makes a 60 MB
+   pluck listenable from anywhere in it. */
+.src-audio {
+  height: 30px;
+  width: 300px;
+  max-width: 100%;
+}
+
+.btn-source-use[disabled] {
+  opacity: 0.5;
+  cursor: default;
+}

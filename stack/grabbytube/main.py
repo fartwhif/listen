@@ -71,6 +71,11 @@ PROTECTED_POST_PATHS = (
 # catalog entry, so it is guarded like the destructive paths. Regex instead of
 # a prefix: "/tracks/" would also catch POST /tracks/tunester (a run request).
 _PROTECTED_POST_TRACK_META = _re.compile(r"^/tracks/[^/]+/meta$")
+# POST /tracks/{video_id}/sources makes one cached candidate this track's audio
+# (a manual override of a tuning verdict): the same class of change - library
+# audio gets replaced - so the same token. The GET on that path is a read and
+# stays unguarded.
+_PROTECTED_POST_TRACK_SOURCES = _re.compile(r"^/tracks/[^/]+/sources$")
 
 
 @app.middleware("http")
@@ -79,7 +84,8 @@ async def verify_guarded_token(request: Request, call_next):
     is_destructive = (
         request.method == "DELETE" and path.startswith(PROTECTED_DELETE_PATHS)
     ) or (request.method == "POST" and (path in PROTECTED_POST_PATHS
-                                        or _PROTECTED_POST_TRACK_META.match(path)))
+                                        or _PROTECTED_POST_TRACK_META.match(path)
+                                        or _PROTECTED_POST_TRACK_SOURCES.match(path)))
     if is_destructive and settings.api_token and not compare_digest(request.headers.get("x-grabby-token", ""), settings.api_token):
         return JSONResponse(status_code=401, content={"detail": "Invalid or missing token"})
     return await call_next(request)

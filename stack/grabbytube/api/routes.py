@@ -8,7 +8,7 @@ from pathlib import Path
 import aiohttp
 import yt_dlp
 from fastapi import APIRouter, HTTPException, Request, UploadFile, File
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, Response
 from pydantic import BaseModel
 
 from config import settings
@@ -310,6 +310,32 @@ class TrackMetaRequest(BaseModel):
     # so an empty artist means "query by title only" next tunester run.
     artist: str = ""
     title: str
+
+
+class TrackSourceApplyRequest(BaseModel):
+    # Manual override of a tuning verdict. `key` is the SONG key of the attempt
+    # ledger this track's name resolves to, `source` the blob key of ONE release
+    # in it; tunester re-reads both from that ledger instead of trusting the
+    # request, so a stale panel cannot deliver some other song's audio.
+    key: str
+    source: str
+
+
+def _hex40(value: str, what: str) -> str:
+    value = (value or "").strip()
+    if not _re.fullmatch(r"[0-9a-f]{40}", value):
+        raise HTTPException(400, f"{what} must be a 40-hex key")
+    return value
+
+
+def _catalog_track(video_id: str) -> dict:
+    """The catalog row for `video_id`, or 404. Doubles as the existence check
+    every per-track route needs."""
+    track = next((t for t in load_catalog() if t.get("videoId") == video_id),
+                 None)
+    if track is None:
+        raise HTTPException(404, "Track not found")
+    return track
 
 
 # --- Startup ---
@@ -763,6 +789,95 @@ async def set_track_meta(video_id: str, req: TrackMetaRequest):
         raise HTTPException(500, f"tag write failed: {e}")
     update_index_file()
     return track
+
+
+# --- Tunester evidence: what it tried, and a manual override ---
+
+@router.get("/tracks/{video_id}/sources")
+async def get_track_sources(video_id: str):
+    """What tunester's last run for this track tried, gate by gate.
+
+    The tuner keeps an attempt ledger per song: every release it fetched, the
+    verdict that accepted or refused each one (length anchor, AcoustID
+    attribution, LLM version gate), and where the answer each verdict rests on
+    came from and how old it is. This hands that record to the library - keyed by
+    the EXACT query this track would be tuned as - next to what the library holds
+    for it right now, so a refused copy can be judged against the file that was
+    delivered instead. A track no tune has ever been recorded for answers
+    `found: false` with the name that was asked about, not an empty box.
+    """
+    from processor import _get_audio_metadata  # as in /tracks/rebuild
+    track = _catalog_track(video_id)
+    got = await tunester.attempts(tunester.ledger_name(track))
+    mp3 = settings.output_path / video_id / f"{video_id}.mp3"
+    now: dict = {}
+    try:
+        if mp3.exists():
+            now = await _get_audio_metadata(mp3)
+    except Exception:  # a probe failure must not hide the evidence
+        now = {}
+    got["library"] = {
+        "video_id": video_id,
+        "artist": track.get("author"), "title": track.get("title"),
+        "tuned": bool(track.get("tuned")),
+        "duration": now.get("duration") or track.get("duration"),
+        "bit_rate": now.get("bit_rate"),
+        "bytes": mp3.stat().st_size if mp3.exists() else None,
+    }
+    return got
+
+
+@router.get("/tracks/{video_id}/sources/blob/{store}/{key}")
+async def get_track_source_blob(video_id: str, store: str, key: str,
+                                request: Request):
+    """Audition one cached candidate - or the stored delivery - in full.
+
+    Served out of tunester's own cache, which holds exactly the bytes the gates
+    heard: judging a "that is the live take" veto on somebody else's re-encode
+    would be judging a different recording. Range requests are relayed, so a
+    seeking player can hear the chorus of a 60 MB FLAC album pluck without
+    downloading the album first.
+    """
+    _catalog_track(video_id)
+    if store not in ("source", "delivery"):
+        raise HTTPException(404, "No such blob store")
+    _hex40(key, "blob key")
+    try:
+        status, headers, body = await tunester.source_stream(
+            store, key, request.headers.get("range", "").strip())
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+    if status not in (200, 206):
+        # Tunester's own answer (usually "not cached"): relay it verbatim, so a
+        # blob that was evicted from the cache reads as itself rather than as a
+        # broken player.
+        detail = await body.read() if hasattr(body, "read") else b""
+        return Response(status_code=status,
+                        content=detail or b'{"error": "not cached"}',
+                        media_type=headers.get("content-type",
+                                               "application/json"))
+    return StreamingResponse(body, status_code=status, headers=headers)
+
+
+@router.post("/tracks/{video_id}/sources")
+async def apply_track_source(video_id: str, req: TrackSourceApplyRequest):
+    """Make one of those candidates this track's audio, overriding the tuner.
+
+    Tunester re-probes the cached bytes, transcodes them to the delivery spec and
+    re-verifies the output (the search and the version gates are the parts a human
+    is replacing); the result is swapped in as the track MP3, the item's name and
+    duration follow it, `tuned` goes true, the radio transcode sidecar is dropped
+    and the DrivePod index is rebuilt. Tunester's own verdict is left alone, so
+    the next automatic tune of this name decides on its own evidence again.
+    Requires the API token, like every other path that rewrites library audio.
+    """
+    track = _catalog_track(video_id)
+    key = _hex40(req.key, "song key")
+    source = _hex40(req.source, "source key")
+    try:
+        return await tunester.apply_source(video_id, track, key, source)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
 
 
 # --- Delete track ---

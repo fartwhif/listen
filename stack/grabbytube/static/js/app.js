@@ -260,6 +260,10 @@ async function refreshTracks() {
             target="_blank" rel="noopener"
             title="Open the original YouTube video">YT</a>
           <a class="btn btn-secondary" href="${API}/audio/${encodeURIComponent(t.videoId)}" download>DL</a>
+          <button class="btn btn-secondary btn-sources-track"
+            data-video-id="${escAttr(t.videoId)}"
+            data-title="${escAttr((t.author ? t.author + ' - ' : '') + t.title)}"
+            title="What tunester tried for this song, and why it chose or refused each copy">Sources</button>
           <button class="btn btn-secondary btn-edit-track"
             data-video-id="${escAttr(t.videoId)}"
             data-title="${escAttr(t.title)}"
@@ -686,6 +690,15 @@ document.addEventListener('click', async (e) => {
     e.preventDefault();
     startTrackEdit(editBtn.dataset.videoId, editBtn.dataset.artist,
       editBtn.dataset.title, editBtn.dataset.tuned === 'true');
+    return;
+  }
+
+  // Sources button (tracks) - what tunester tried for this song, and the
+  // manual override of its verdict.
+  const sourcesBtn = e.target.closest('.btn-sources-track');
+  if (sourcesBtn) {
+    e.preventDefault();
+    await loadSources(sourcesBtn.dataset.videoId, sourcesBtn.dataset.title);
     return;
   }
 
@@ -1188,6 +1201,266 @@ async function deleteSelectedDuplicates() {
     alert('Delete failed: ' + err.message);
   } finally {
     deleteSelectedBtn.textContent = 'Delete Selected';
+  }
+}
+
+// --- Tunester evidence (Sources): what it tried, and overruling its verdict ---
+
+// A ledger row is the tuner's own record of one tune: each release it fetched,
+// the gate that accepted or refused it, and where the answer that gate rested on
+// came from. Nothing is inferred in the browser except display formatting - the
+// gate names and reasons are tunester's words, so a panel and a log cannot drift.
+const GATE_NAMES = {
+  probe: 'probe', duration: 'length anchor', acoustid: 'fingerprint',
+  llm: 'version check', 'filter-only': 'name check only',
+  download: 'download', fetch: 'fetch', transcode: 'transcode',
+  output: 'output check', cache: 'delivery store',
+};
+const RESULT_CLASS = { delivered: 'src-delivered', rejected: 'src-rejected',
+                       failed: 'src-failed' };
+
+const sourcesModal = document.getElementById('sources-modal');
+const sourcesBody = document.getElementById('sources-body');
+const sourcesTitle = document.getElementById('sources-title');
+const sourcesSummary = document.getElementById('sources-summary');
+let sourcesVid = '';          // the track whose evidence is open
+let sourcesKey = '';          // its ledger song key: every "Use this" needs it
+let sourcesBusy = false;      // one read or one apply in flight at a time
+
+document.getElementById('close-sources-btn').addEventListener('click', closeSources);
+document.getElementById('sources-refresh-btn').addEventListener('click', () => {
+  if (sourcesVid) loadSources(sourcesVid, sourcesTitle.textContent);
+});
+sourcesModal.addEventListener('click', (e) => {
+  if (e.target === sourcesModal) closeSources();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && sourcesModal.classList.contains('open')) closeSources();
+});
+
+// "Use this": hand the pick to tunester's apply job, which re-probes the cached
+// bytes, transcodes them to the delivery spec, re-verifies the output and swaps
+// the result in as this track's MP3. That is seconds of ffmpeg, not a fetch, so
+// every action button is disabled while one is in flight: two overlapping picks
+// would leave the library holding whichever transcode finished last.
+document.addEventListener('click', async (e) => {
+  const useBtn = e.target.closest('.btn-source-use');
+  if (!useBtn) return;
+  e.preventDefault();
+  if (sourcesBusy || !sourcesKey) return;
+  const vid = useBtn.dataset.videoId;
+  const key = useBtn.dataset.source;
+  const label = useBtn.dataset.label || 'that copy';
+  if (!confirm(`Replace this track's audio with:\n${label}?\n\n` +
+               `Tunester's own verdict about this song is left as it was.`)) {
+    return;
+  }
+  sourcesBusy = true;
+  const buttons = sourcesBody.querySelectorAll('.btn-source-use');
+  buttons.forEach(b => { b.disabled = true; });
+  useBtn.textContent = 'Applying...';
+  try {
+    const res = await api(`/tracks/${encodeURIComponent(vid)}/sources`, {
+      method: 'POST',
+      body: JSON.stringify({ key: sourcesKey, source: key }),
+    });
+    sourcesTitle.textContent = `${res.artist}${res.year ? ` (${res.year})` : ''}`;
+    // The pick is this track's audio now, so re-read the evidence rather than
+    // leaving the panel on the state that justified the press: the row just
+    // applied is the library's file, and re-applying it costs no fetch.
+    await loadSources(vid, sourcesTitle.textContent);
+    refreshTracks();
+    refreshStats();
+  } catch (err) {
+    alert('Apply failed: ' + err.message);
+    useBtn.textContent = 'Use this';
+    buttons.forEach(b => { b.disabled = false; });
+  } finally {
+    sourcesBusy = false;
+  }
+});
+
+function closeSources() {
+  sourcesModal.classList.remove('open');
+  // Stop whatever is auditioning: a hidden <audio> keeps its source loaded and
+  // would go on streaming a 60 MB pluck after the panel is gone.
+  sourcesBody.querySelectorAll('audio').forEach(a => {
+    a.pause();
+    a.removeAttribute('src');
+    a.load();
+  });
+  sourcesVid = '';
+}
+
+function fmtAge(secs) {
+  if (!secs && secs !== 0) return '';
+  const s = Number(secs);
+  if (!isFinite(s) || s < 0) return '';
+  if (s < 90) return 'just now';
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+}
+
+function fmtWhen(epoch) {
+  if (!epoch) return '';
+  const d = new Date(epoch * 1000);
+  return isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 16).replace('T', ' ');
+}
+
+// Where a verdict's answer came from. `state` is tunester's own conclusion about
+// the lookup (hit = read from this disk; fresh / unanswered = asked the service),
+// `age` how long that stored answer has been sitting here. "The fingerprint says
+// live take" and "the fingerprint said live take 13 days ago and nobody has asked
+// again since" are different claims to judge.
+function srcAnswers(list) {
+  if (!Array.isArray(list) || !list.length) return '';
+  const rows = list.map(a => {
+    const what = a.kind || a.store || 'lookup';
+    const age = fmtAge(a.age);
+    const bits = [esc(what), esc(a.state || '')];
+    if (age) bits.push(esc(age));
+    if (a.bytes) bits.push(esc(fmtSize(a.bytes)));
+    const title = `${a.state || ''} ${what} ${a.source || ''}` +
+      `${a.saved ? ' saved ' + fmtWhen(a.saved) : ''}`;
+    return `<span class="src-answer" title="${escAttr(title)}">` +
+      `${bits.join(' \u00b7 ')}</span>`;
+  });
+  return `<div class="src-answers" title="Where this row's verdicts came from">` +
+    `${rows.join('')}</div>`;
+}
+
+function srcAcoustid(a) {
+  if (!a) return '<span class="src-na">fingerprint: gate was skipped</span>';
+  const bits = [`best ${Math.round((a.best || 0) * 100)}%`,
+                `${a.nrecs || 0} linked recording(s)`];
+  if (a.matched) {
+    bits.push(`match: ${a.matched[0]} - ${a.matched[1]} ` +
+              `(${Math.round((a.matched[3] || 0) * 100)}%)`);
+  }
+  return `<span class="src-fact" title="${escAttr((a.top || []).join('\n'))}">` +
+    `fingerprint: ${esc(bits.join(', '))}</span>`;
+}
+
+function srcLlm(l) {
+  if (!l) return '<span class="src-na">version check: not asked</span>';
+  if (l.error) {
+    return `<span class="src-na">version check: unavailable ` +
+      `(${esc(String(l.error).slice(0, 80))})</span>`;
+  }
+  return `<span class="src-fact" title="${escAttr(l.reason || '')}">` +
+    `version check: ${esc(l.version || '?')} ${l.match ? 'match' : 'no match'}</span>`;
+}
+
+function srcRow(a, vid, currentKey) {
+  const gate = GATE_NAMES[a.gate] || a.gate || '';
+  const result = a.result || '?';
+  const store = a.store || 'source';
+  const cached = a.bytes ? fmtSize(a.bytes) : 'not cached';
+  // The audition URL is the blob relay: tunester's own cache bytes, Range-served,
+  // so a native player can seek into a FLAC album rip without downloading it.
+  const audition = (a.bytes && a.key)
+    ? `<audio class="src-audio" controls preload="metadata" src="` +
+      `${escAttr(`${API}/tracks/${encodeURIComponent(vid)}/sources/blob/${store}/` +
+        `${a.key}`)}"></audio>`
+    : '';
+  const canUse = !!(a.key && a.bytes && store === 'source');
+  const label = `${a.uploader || a.source || '?'}: ${a.title || a.file || ''}`;
+  const facts = [a.reported ? `reported ${Math.round(a.reported)}s` : null,
+                 a.duration ? `probed ${Math.round(a.duration)}s` : null,
+                 a.anchor ? `anchor ~${Math.round(a.anchor)}s (${a.anchor_from || '?'})`
+                          : null,
+                 a.posted ? `posted ${fmtUploadDate(String(a.posted))}` : null]
+    .filter(Boolean).join(' \u00b7 ');
+  const isCurrent = !!(currentKey && a.key && a.key === currentKey);
+  return `
+    <div class="src-item ${RESULT_CLASS[result] || ''}${isCurrent ? ' src-current' : ''}">
+      <div class="src-head">
+        <span class="src-result">${esc(result.toUpperCase())}` +
+          `${gate ? ` \u00b7 ${esc(gate)}` : ''}</span>
+        <span class="src-name">${esc(a.title || a.file || a.key || '')}</span>
+        <span class="src-from">${esc(a.uploader || a.source || '?')}` +
+          `${a.release ? ` \u00b7 ${esc(a.release)}` : ''}</span>
+      </div>
+      <div class="src-why">${esc(a.why || (result === 'delivered'
+        ? 'the copy this run delivered' : ''))}</div>
+      ${facts ? `<div class="src-facts">${esc(facts)}</div>` : ''}
+      <div class="src-facts">${srcAcoustid(a.acoustid)}</div>
+      <div class="src-facts">${srcLlm(a.llm)}</div>
+      ${srcAnswers(a.answers)}
+      <div class="src-actions">
+        <span class="src-size">${esc(cached)}${a.ext ? ` ${esc(a.ext)}` : ''}</span>
+        ${audition}
+        ${canUse ? `<button class="btn btn-secondary btn-source-use"
+          data-video-id="${escAttr(vid)}" data-source="${escAttr(a.key)}"
+          data-label="${escAttr(label)}">Use this</button>` : ''}
+      </div>
+    </div>`;
+}
+
+function renderSources(data) {
+  const lib = data.library || {};
+  if (!data.found) {
+    sourcesKey = '';
+    sourcesBody.innerHTML = `<div class="empty-msg">No tuning record for ` +
+      `<b>${esc(data.query || '')}</b> yet.` +
+      `${data.error ? `<div class="src-why" style="color:#d44">${esc(data.error)}</div>` : ''}` +
+      `<div class="src-why">Run this track through tunester to collect its evidence.</div></div>`;
+    sourcesSummary.textContent = '';
+    return;
+  }
+  sourcesKey = data.key || '';
+  const attempts = Array.isArray(data.attempts) ? data.attempts : [];
+  const current = attempts.find(a => a.result === 'delivered');
+  const head = [
+    `${data.artist || ''}${data.title ? ` - ${data.title}` : ''}` +
+      `${data.year ? ` (${data.year})` : ''}`,
+    data.anchor ? `length anchor ~${Math.round(data.anchor)}s` : 'no length anchor',
+    data.album ? `album: ${data.album}` : '',
+    data.outcome ? `run: ${data.outcome}` : '',
+    fmtWhen(data.finished) ? `ran ${fmtWhen(data.finished)}Z` : '',
+  ].filter(Boolean);
+  const libLine = `library: ${fmtDuration(lib.duration)} ` +
+    `${lib.bit_rate ? `${lib.bit_rate} kbps ` : ''}` +
+    `${lib.bytes ? fmtSize(lib.bytes) : 'no file'}` +
+    `${lib.tuned ? ' (tuned)' : ' (original YouTube audio)'}`;
+  const asked = data.raw && data.raw !== (data.query || '')
+    ? `<div class="src-why">the run was asked as: "${esc(data.raw)}"</div>` : '';
+  sourcesBody.innerHTML = `
+    <div class="src-run">
+      <div class="src-run-head">${esc(head[0])}</div>
+      <div class="src-facts">${esc(head.slice(1).join(' \u00b7 '))}</div>
+      ${asked}
+      <div class="src-facts">${esc(libLine)}</div>
+      ${data.error ? `<div class="src-why" style="color:#d44">run error: ` +
+        `${esc(data.error)}</div>` : ''}
+      ${srcAnswers(data.answers)}
+    </div>
+    ${attempts.length ? attempts.map(a => srcRow(a, lib.video_id || '',
+      current && current.key)).join('')
+      : '<div class="empty-msg">That run fetched nothing.</div>'}`;
+  const refused = attempts.filter(a => a.result !== 'delivered').length;
+  sourcesSummary.textContent = `${attempts.length} attempt(s), ${refused} refused`;
+}
+
+async function loadSources(vid, title) {
+  if (sourcesBusy) return;
+  sourcesBusy = true;
+  sourcesVid = vid;
+  sourcesKey = '';
+  sourcesTitle.textContent = title || 'Tuning evidence';
+  sourcesModal.classList.add('open');
+  sourcesBody.innerHTML = '<div class="empty-msg"><span class="spinner"></span> ' +
+    " Reading the tuner's record...</div>";
+  sourcesSummary.textContent = '';
+  try {
+    const data = await api(`/tracks/${encodeURIComponent(vid)}/sources`);
+    renderSources(data);
+  } catch (err) {
+    sourcesBody.innerHTML = `<div class="empty-msg" style="color:#d44">` +
+      `${esc(err.message)}</div>`;
+  } finally {
+    sourcesBusy = false;
   }
 }
 

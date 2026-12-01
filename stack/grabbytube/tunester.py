@@ -9,6 +9,12 @@ succeeds, even when no verified file is delivered:
 - job error with fixup data   -> apply the artist/title/year fixup only
 - job error without fixup     -> track untouched, reported as an error
 
+tunester also keeps an ATTEMPT LEDGER per song: every release its last run
+fetched, the gate that decided each one, and the cache key those bytes are
+stored under. `attempts()` reads it for the library's Sources panel and
+`apply_source()` lets a person override the verdict - deliver a copy the gates
+refused - without rewriting the tuner's own decision (see `apply_source`).
+
 When the year is known the item title becomes "TITLE (YEAR)"; otherwise
 just "TITLE".
 """
@@ -34,6 +40,9 @@ logger = logging.getLogger("grabbytube.tunester")
 
 POLL_INTERVAL = 5  # seconds between tunester job polls
 UPSTREAM_CLEAR_TIMEOUT = 15  # seconds to wait on tunester's own queue clear
+# A ledger read is two file reads on the tuner, but it arrives over HTTP via the
+# gateway, and a tuner that is not answering must not hang a library poll.
+ATTEMPTS_TIMEOUT = 20
 
 
 def _slug_header() -> dict[str, str]:
@@ -554,4 +563,163 @@ async def clear_run() -> dict:
         "rows": rows,
         "upstream_jobs": upstream,
         "tracks": list(_progress.values()),
+    }
+
+
+# --- The attempt ledger: see what the tuner tried, overrule its verdict ------
+
+def ledger_name(track: dict) -> str:
+    """The name to ask the ledger about for this catalog row: EXACTLY the query
+    `_run_one` sends it on the next tune ("Artist - Title"). Same string = same
+    ledger, so the panel cannot show evidence for a different song than the one
+    this track would be tuned as; a row whose title already carries the tuner's
+    own "(YEAR)" still matches, because tunester indexes the ledger by the raw
+    query it was given AND resolves a typed year group to the song identity."""
+    return " - ".join(
+        x for x in (track.get("author", ""), track.get("title", "")) if x
+    ).strip()
+
+
+async def attempts(name: str) -> dict:
+    """What tunester's last run for `name` fetched and decided.
+
+    `{"found": false, "query": ...}` when no run has ever been recorded under
+    this name - an untuned track whose raw YouTube title was never sent to the
+    tuner, or a tune old enough that its ledger was evicted with the cache it
+    lives in - reported rather than hidden, because "no evidence for this exact
+    name" is what the panel has to say instead of showing an empty box. A tuner
+    that is down or slow is the same answer plus an `error`: this is a reading
+    aid on top of the tuner, never a dependency of the library."""
+    base = settings.tunester_url.rstrip("/")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{base}/api/attempts", params={"name": name},
+                                   timeout=aiohttp.ClientTimeout(
+                                       total=ATTEMPTS_TIMEOUT)) as r:
+                if r.status == 404:
+                    return {"found": False, "query": name}
+                if r.status != 200:
+                    text = (await r.text())[:200]
+                    return {"found": False, "query": name,
+                            "error": f"tunester HTTP {r.status}: {text}"}
+                data = await r.json()
+        data["found"] = True
+        data["query"] = name
+        return data
+    except (aiohttp.ClientError, OSError, ValueError) as e:
+        return {"found": False, "query": name, "error": str(e)[:200]}
+
+
+async def source_stream(store: str, key: str, range_header: str = ""):
+    """Stream one cached blob (a candidate's source bytes, or a stored delivery)
+    out of tunester's cache so a person can audition it.
+
+    (status, headers, byte iterator) for EVERY answer tunester gave, including
+    its 404 "not cached": the route relays that verbatim, so bytes that were
+    evicted from the cache read as themselves instead of as a broken player. Only
+    a transport failure raises.
+
+    Tunester's Range answer is passed through as-is, because seeking is the entire
+    point: a 60 MB FLAC album pluck has to be listenable from anywhere in it
+    without downloading it first. Its Content-Length is dropped on a partial
+    response (tunester already sends the range's own length, and a second,
+    mismatched copy is worse than chunked transfer); a request that carried no
+    Range never sends one upstream."""
+    base = settings.tunester_url.rstrip("/")
+    headers = {"Range": range_header} if range_header else {}
+    session = aiohttp.ClientSession()
+    try:
+        r = await session.get(f"{base}/api/{store}/{key}", headers=headers,
+                              timeout=aiohttp.ClientTimeout(total=3600))
+    except (aiohttp.ClientError, OSError) as e:
+        await session.close()
+        raise RuntimeError(f"tunester blob fetch failed: {e}") from e
+    out: dict[str, str] = {}
+    for h in ("content-type", "accept-ranges", "content-disposition"):
+        if h in r.headers:
+            out[h] = r.headers[h]
+    if r.status == 206:
+        if "content-range" in r.headers:
+            out["content-range"] = r.headers["content-range"]
+    elif "content-length" in r.headers:
+        out["content-length"] = r.headers["content-length"]
+
+    async def chunks():
+        try:
+            async for chunk in r.content.iter_chunked(1 << 20):
+                yield chunk
+        finally:
+            r.release()
+            await session.close()
+
+    return r.status, out, chunks()
+
+
+async def apply_source(vid: str, track: dict, key: str, source: str) -> dict:
+    """Deliver one candidate from this track's ledger, on the owner's ear.
+
+    Runs tunester's `apply` job (re-probe, transcode to the delivery spec,
+    re-verify the output - see `pipeline.apply_cached` for exactly which gates a
+    human is replacing), then treats the result exactly as a tunester run treats
+    ITS delivery: swap it in as the track MP3 (hardlinking the hub's shared blob
+    when there is one), apply the fixup from the ledger's own song identity, mark
+    the track tuned, invalidate the radio transcode sidecar and rebuild the
+    DrivePod index.
+
+    Tunester's verdict is NOT rewritten: `apply` does not write the delivery
+    store, so the next automatic tune of this name re-decides on its own evidence
+    and a manual pick never quietly changes what the pipeline would do next time.
+    Re-applying this same copy later costs one ffmpeg pass and no fetch, because
+    its source bytes are still in tunester's cache."""
+    base = settings.tunester_url.rstrip("/")
+    timeout = aiohttp.ClientTimeout(total=settings.tunester_timeout)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(f"{base}/api/apply",
+                                json={"key": key, "source": source,
+                                      "name": ledger_name(track)},
+                                headers=_slug_header(),
+                                timeout=aiohttp.ClientTimeout(total=60)) as r:
+            if r.status != 202:
+                text = (await r.text())[:200]
+                raise RuntimeError(f"tunester apply failed: "
+                                   f"HTTP {r.status} {text}")
+            jid = (await r.json())["id"]
+
+        deadline = time.monotonic() + settings.tunester_timeout
+        job: dict = {}
+        while True:
+            async with session.get(f"{base}/api/job/{jid}",
+                                   headers=_slug_header(),
+                                   timeout=aiohttp.ClientTimeout(total=60)) as r:
+                if r.status != 200:
+                    raise RuntimeError(
+                        f"tunester job lookup failed: HTTP {r.status}")
+                job = await r.json()
+            if job.get("status") in ("done", "error"):
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"tunester apply {jid} timed out after "
+                    f"{settings.tunester_timeout}s")
+            await asyncio.sleep(POLL_INTERVAL)
+        if job.get("status") != "done" or not job.get("file"):
+            raise RuntimeError("tunester apply failed: "
+                               f"{(job.get('error') or 'no file delivered')[:300]}")
+        await _replace_file(session, base, jid, vid)
+
+    artist = job.get("artist") or track.get("author") or ""
+    title = job.get("title") or track.get("title") or ""
+    year = job.get("year")
+    duration = (await _get_audio_metadata(
+        settings.output_path / vid / f"{vid}.mp3")).get("duration")
+    updated = apply_fixup(vid, track, artist, title, year, duration) or track
+    mark_tuned(vid)
+    update_index_file()
+    logger.info(f"manual apply on {vid}: {artist} - {title} "
+                f"(source blob {source[:12]}, {job.get('filename')})")
+    return {
+        "video_id": vid,
+        "artist": artist, "title": title, "year": year,
+        "duration": duration, "filename": job.get("filename"),
+        "track": updated,
     }

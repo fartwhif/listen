@@ -17,8 +17,8 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
 | `stack/drivepod/` | `fartwhif/DrivePod` | `76899743f325c571cad3f8810fffb683105109f4` (2026-11-30) | 2 |
-| `stack/grabbytube/` | `fartwhif/GrabbyTube` | `9df8376a179e706447d68bdc7f866624285c57e0` (2026-11-30) | 8 |
-| `stack/tunester/` | `fartwhif/tunester` | `a310334e6ddcdde49bba71bc30555b6903462958` (2026-11-18) | 3 |
+| `stack/grabbytube/` | `fartwhif/GrabbyTube` | `de7efebc2a4f940c67b4936ab8882b192a0c9a36` (2026-12-01) | 8 |
+| `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
 | `stack/vault/` | `fartwhif/ytcookies` | `5583968434b77e0ef1e22768a7dd66891fa1ae29` (2026-11-24) | 1 |
 | `stack/streamfix/` | `FrogRock/dnas/stream-fix` (same SHA) | `7585c5479ad23d234065c379761a78de2c266591` | 0 |
@@ -526,8 +526,76 @@ tunester, never the stream) and the front partition's bare aliases forward
 still uses `video.thumbnailPath` exactly as index.json carries it — prefixed by
 the backend, so nothing here needed a change.
 
-## `stack/grabbytube/` — GrabbyTube @ 9df8376
+## `stack/grabbytube/` — GrabbyTube @ de7efeb
 
+> **2026-12-01 re-vendor (9df8376 → de7efeb).** One upstream commit —
+> *"sources: show what tunester tried, and let a person overrule it"* — the
+> library's window onto the tuner's evidence: `GET /tracks/{vid}/sources` answers
+> with tunester's attempt ledger for the track's own query plus a `library` block
+> naming the file the owner has now, `GET
+> `/tracks/{vid}/sources/blob/{store}/{key}` relays one cached blob (tunester's
+> 206 + `Content-Range` pass straight through, so a 60 MB album pluck is
+> auditionable from anywhere in it without downloading it first), and the
+> token-guarded `POST /tracks/{vid}/sources` makes one refused candidate the
+> track's audio. `main.py`'s guard list grew `_PROTECTED_POST_TRACK_SOURCES`
+> beside the meta route — the GET on that same path stays unguarded, like every
+> other read, because auditioning is a read. `static/css/style.css` carries the
+> panel's CSS and is a byte copy of the pin (no hub patch).
+>
+> Install: upstream's range touches exactly six hub-patched files
+> (`api/routes.py main.py static/css/style.css static/index.html static/js/app.js
+> tunester.py`); `git merge-file` (current = the vendored copy, base = `9df8376`,
+> other = `de7efeb`) gave **0 conflicts** in `api/routes.py`, `main.py`,
+> `static/js/app.js` and `static/css/style.css`, **1** in `static/index.html` (the
+> `?v=` cache-bust on the line the hub makes relative — resolved by hand to
+> relative + `?v=28`), and **2 spots in `tunester.py`** where the merge came out
+> clean but WRONG: upstream grew `_submit`/`_job`'s `session.get(...)` and
+> `_replace_file`'s download without the hub's `headers=_slug_header()`, so the
+> apply call and its job poll needed that argument added by hand. `config.py`,
+> `db.py` and `processor.py` are byte-identical between the pins (their blobs are
+> `12b66d5a…`, `789314f0…`, `73a1a93c…` by sha256), so their vendored copies did
+> not move and were not re-merged. Patch set **unchanged in content** — the
+> vendored-vs-pin ADDED/REMOVED CONTENT line-SETS under the recipe at the end of
+> this section are identical at both pins for `api/routes.py` 31/2 (`9c646ff6`
+> over `0444512d`), `main.py` 22/0 (`56ae0c1f`, nothing removed), `config.py`
+> 41/0 (`1e4424cb`), `db.py` 39/4 (`d8bc145a` over `9481bef3`), `processor.py`
+> 80/30 (`9de8f66e` over `9c97049e`) and `static/js/app.js` 13/1 (`3fe63b8e` over
+> `40ae8c9e`); only offsets move (`api/routes.py` -566→-592, -909→-1024; `main.py`
+> -86→-92). Hunk counts are a SEPARATE measurement of the same diff: `api/routes.py`
+> 3/3 (old/new pin) at both context widths, `main.py` 2/2, `config.py` 5 at `-U0`
+> and 4 at default, `db.py` 4/3, `processor.py` 14/8, `app.js` 1/1,
+> `static/index.html` 2/2. `tunester.py` is the one file whose ADDED set GREW,
+> 57/16 (`a01d32db` over `293fac77`) → 59/16 (`d3fe28ed` over `293fac77`), and the
+> growth is exactly the two `headers=_slug_header(),` argument lines upstream's new
+> calls need (`POST /api/apply` and its `GET /api/job/<id>` poll) — the REMOVED set
+> is byte-identical and the diff is 8→10 hunks at `-U0` (4→6 at default context)
+> for the same two insertions. That is the same gate extended to two more requests,
+> not a new one: the ledger and blob reads deliberately carry NO slug, because
+> nothing about `/api/attempts` or `/api/<store>/<key>` is partition-specific, while
+> an `apply` job DOES take it, because the slug is what lands the picked delivery in
+> the shared blob store for the partition to hardlink (see `platform/poolimport.py`).
+> `static/index.html` is 7/2 at both pins and its two SETS differ ONLY in the one
+> line upstream itself moved at both ends of the pair — the `?v=` cache-bust
+> (27 → 28) sitting on the hub's relative-ref line (`276fb142`/`56e3b5cc` →
+> `c6826245`/`4117455a`).
+>
+> Verification that the hub contract survived: `platform/tests/
+> test_grabby_sources_routes.py` (19 tests, passes in-image) drives the vendored
+> modules with an `aiohttp` recorder — the ledger is asked for with `_run_one`'s
+> own query (`ledger_name` == `Artist - Title`, the string the tuner was given), a
+> tuner with no record for that name and a tuner that is down both answer
+> `found: false` + the query instead of throwing, EVERY tunester answer is
+> relayed rather than re-synthesised (the 206 with its `Content-Range`,
+> `Content-Length` not duplicated onto a partial body, tunester's own 404 "not
+> cached" body so a stale panel says that and not "dead player"), only a transport
+> failure raises and it reaches the panel as a 502 naming the reason, the store
+> and the 40-hex key are validated before anything is fetched, the token guard
+> fires on the POST and not on the GET of the same path, and a landed pick
+> hardlinks the pool blob, keeps `createdAt` in the merged sidecar, deletes the
+> stale FrogRock transcode, leaves no scratch, and never claims a DrivePod-owned
+> folder — while a pick that never landed leaves the track's MP3 bytes exactly as
+> they were.
+>
 > **2026-11-30 re-vendor (b1c2708 → 9df8376).** One upstream commit — *"tracks:
 > put a tuned track's original YouTube audio back"* — the feature the library
 > never had: a tuned track could only move forward (tunester replaces the MP3
@@ -686,16 +754,154 @@ the backend, so nothing here needed a change.
 | `processor.py` | `_COOKIES_FILE` is the env-named partition file (upload/delete write a real partition path); `effective_cookies_file()` offers `[settings.cookies_file] + (shared, local)` with the same exists-and-non-empty skip, so a fresh partition with no export still passes no `--cookies`; bgutil `base_url` and both `["yt-dlp"]` argv heads come from settings; **`_write_mp3_tags` copy-on-write** — when a partition slug is set and the file has `st_nlink > 1`, copy + `os.replace` gives this copy a private inode before mutagen saves, because mutagen writes through the fd and retitling a blob link would rewrite the shared `/data/pool/blobs/<sha256>.mp3` and leave its hash-name describing the wrong bytes | slug unset ⇒ no `stat()`, in-place save as today |
 | `processor.py` (worker) | real concurrency cap: upstream `await`ed one job before taking the next, so `settings.max_concurrent` could never exceed 1 and `quota.concurrentDownloads` was decorative. The hub loop claims jobs into `asyncio.create_task` up to `max_concurrent`, reaps with `asyncio.wait(FIRST_COMPLETED)`, and calls `reclaim_stale_jobs()` at start. Proven per partition: the quota-1 test partition's second job stayed `queued` until the first harvest ended, while a quota-2 partition ran two 6 s harvests in exact overlap | standalone: `max_concurrent`'s default 2 now genuinely means 2 |
 | `processor.py` (index) | `audioPath`/`thumbnailPath` stay **relative and unprefixed**: DrivePod resolves them against its own `CACHE_DIR` (`resolveGrabbyAudioPath`), and this app's UI sits under its own mount where a relative path already lands right. f0f0aae rewrote this same file's `update_index_file()` so the index lists **only what this app authored** — an item JSON with a non-empty `createdAt` AND a catalog record (via `load_catalog()`, imported here already) — counting foreign folders and WARNing on `createdAt`-without-catalog, so an index entry is now an ownership statement, which is what DrivePod's `isGrabbyAuthored` filter reads. Output dir (`GRABBY_OUTPUT_DIR`) and catalog (`GRABBY_CATALOG_PATH`) still come from `config.py` settings, so a sweep sees only this tenant's cache | — |
-| `tunester.py` | `_slug_header()` sends `X-Partition-Slug` on `POST /api/tune`, `GET /api/job/<id>`, `GET /api/dl/<jid>`, `POST /api/clear`; `_hardlink_delivery()` uses `os.link` + `os.replace` when the download response carries `X-Pool-Path` (see `platform/poolimport.py`), else today's streamed write | header absent ⇒ no header; no `X-Pool-Path` ⇒ streamed bytes |
+| `tunester.py` | `_slug_header()` sends `X-Partition-Slug` on `POST /api/tune`, `GET /api/job/<id>`, `GET /api/dl/<jid>`, `POST /api/clear`, and — since `de7efeb` — on the manual pick's `POST /api/apply` plus that job's `GET /api/job/<id>` poll, so the chosen delivery lands in the shared blob store this partition can hardlink; the ledger and blob reads carry NO slug, because nothing about `/api/attempts` or `/api/<store>/<key>` is partition-specific. `_hardlink_delivery()` uses `os.link` + `os.replace` when the download response carries `X-Pool-Path` (see `platform/poolimport.py`), else today's streamed write — the path a pick takes too, since `/api/dl` answers both kinds of job the same way | header absent ⇒ no header; no `X-Pool-Path` ⇒ streamed bytes |
 | `static/index.html`, `static/js/app.js` | `API` derived from `document.baseURI` (empty standalone, `/l/<slug>/grabby` under the gateway); shell refs made relative | |
 
-## `stack/tunester/` — tunester @ a310334
+**The recipe every patch-set number in this file's 2026-12-01 rows comes from.**
+Quote it with the numbers, because three different metrics have been called "the
+line-SET" here and they disagree on both counts and hashes:
+
+```
+git diff --no-index -U0 <file-at-the-pin> <vendored file>   # default whitespace flags
+  | grep '^+' | grep -v '^+++' | cut -c2-    # ADDED side (the HUB lines); the REMOVED
+                                            # side is grep '^-' | grep -v '^---'
+  | grep -v '^[[:space:]]*$'                # drop blank/whitespace-only lines
+  | sort                                    # NOT sort -u: a patch that repeats a line
+                                            # twice has two lines of content
+  | md5sum | cut -c1-8
+```
+
+No trimming: leading indent is content, and these patch bodies are
+indentation-sensitive. Direction is part of the claim, not a detail — the ADDED set
+is what the vendored copy has and the pin does not (hub lines), the REMOVED set is
+what the pin has and the copy does not (upstream lines the patch rewrites); a
+vendored-vs-pin diff and a pin-vs-vendored diff invert each other. Hunk counts are a
+SEPARATE measurement of the same diff (`grep -c '^@@'`), and `-U0` disagrees with
+default context for most files, so each hunk number names its context width. Measured
+this way at the pins (old → new; `add/rem` md5s, then `-U0`/default hunk counts):
+tunester `pipeline.py` 46/2 `bfd66dc4`/`64b8d377` (3, 3) and `sources.py` 20/4
+`1dff1d35`/`ab2f2d42` (3, 2) unchanged across `a310334` → `3b53dca`, `web.py` 193/16
+`15421dad`/`9036a1f7` → 234/28 `34cca574`/`4260048c` (19→21, 9→11); grabbytube
+`api/routes.py` 31/2 `9c646ff6`/`0444512d` (3, 3), `main.py` 22/0 `56ae0c1f`/empty
+(2, 2), `tunester.py` 57/16 `a01d32db`/`293fac77` → 59/16 `d3fe28ed` (8→10, 4→6),
+`config.py` 41/0 `1e4424cb` (5, 4), `db.py` 39/4 `d8bc145a`/`9481bef3` (4, 3),
+`processor.py` 80/30 `9de8f66e`/`9c97049e` (14, 8), `static/js/app.js` 13/1
+`3fe63b8e`/`40ae8c9e` (1, 1), `static/index.html` 7/2 `276fb142`/`56e3b5cc` →
+`c6826245`/`4117455a` (2, 2). The drivepod pair at `76899743f3` is `server.ts` 118/13
+`dab04ce5`/`bde575bf` (17, 11) and `app.component.ts` 23/9 `b9722d3b`/`fbb0c9c8`
+(10, 9) — the numbers its 2026-11-30 row quotes, which is why this recipe is the one
+used here.
+
+Two other metrics are in older rows, and the difference is content, not sloppiness:
+inserting the `sed` trim and changing `sort` to `sort -u` turns the same grabby pairs
+into 31/2, 22/0, 45/15, 41/0, 34/4, 80/30, 13/1, 7/2 (the counts an earlier draft of
+this row carried). And the 2026-11-17/11-18/11-30 grabby rows are not diff-derived at
+all: they count WHOLE-FILE unique line-sets (every non-blank line the vendored copy
+has and the pin lacks, and vice versa), which reproduces their `routes.py` 30/2,
+`db.py` 29/4, `main.py` 22/0, `app.js` 11/1, `static/index.html` 7/2, `config.py`
+41/0 and `tunester.py` 31/4. Two of their numbers I could not reproduce under any
+recipe: the 2026-11-18 rows' "`app.js` … 14 lines each" (measured 10/1 and 11/1
+whole-file, 13/1 diff-derived — the only 14 near it is that pair's two sides summed),
+and the 2026-11-30 row's byte-exact-vs-trimmed labels for `processor.py` (the drift
+it calls byte-exact, 79→78 add / 27→25 rm, is what the TRIMMED whole-file sets give;
+the indentation-sensitive pair is 80/28 → 79/29). A claim is only comparable to a
+claim that names its pipeline.
+
+## `stack/tunester/` — tunester @ 3b53dca
 
 | File | Patch | Gate |
 |---|---|---|
 | `pipeline.py` | `cookie_candidates()`: when `TUNESTER_COOKIES` lists every partition's jar, offer only readable non-empty files sorted **newest-mtime-first** — the vault exports while its session is live, so the newest jar is the one a browser refreshed last, and a dead jar on YouTube looks like "all sources exhausted". `find_cookies()` keeps an explicit `--cookies` outranking them. The download passes the chosen jar to `browser_user_agent(cookies)` | `TUNESTER_COOKIES` unset ⇒ `COOKIES_CANDIDATES`, unchanged |
 | `sources.py` | `browser_user_agent(cookies)` reads the state file **next to the jar it is describing** (`session-state.json` is written beside each export): the hub's newest-jar-wins choice otherwise pairs one partition's session with another's UA, and a mismatched UA on a live session is a kill signal. Lookup keyed on `TUNESTER_COOKIES` being set; the search call site passes the jar too | unset ⇒ today's single state file |
-| `web.py` | single-flight: `_PENDING` keyed on `sources._norm(name)` (the shape the delivery cache hashes), consulted only for requests carrying `X-Partition-Slug`; a request for a song already being found ATTACHES (`attached: true`, waiter recorded) instead of fetching again, and the key is released in a `finally` with an identity check so a later request keeps its own claim. Blob serving: on success `platform/poolimport.blob_for()` puts the rip in the content-addressed store, `/api/dl` serves the BLOB and names it in `X-Pool-Path`; a blob-store failure is logged in the job and the output-dir copy is served, so it never looks like a failed tune. `_job_view`/`_job_public` add `slug`/`waiters` only for hub jobs. `_tune_one()` converts the pipeline's own `sys.exit()` into a `RuntimeError` so the worker's `except SystemExit` arm stops swallowing blob failures and dropping the `target` fixup. `_load_poolimport()` resolves `platform/` via `STACK_DIR` or one/two parents up, `None` standalone | header unset ⇒ today's responses key for key; `TUNESTER_BLOBS` unset ⇒ job keeps its own file |
+| `web.py` | single-flight: `_PENDING` keyed on `sources._norm(name)` (the shape the delivery cache hashes), consulted only for requests carrying `X-Partition-Slug`; a request for a song already being found ATTACHES (`attached: true`, waiter recorded) instead of fetching again, and the key is released in a `finally` with an identity check so a later request keeps its own claim. Since `3b53dca` the record builder is `_job_record(name, outdir, slug, kind="tune", key="", source="")` (upstream renamed it `_new_job` and gained the same `kind`/`key`/`source`), and **a `kind == "apply"` job deliberately does NOT take `_PENDING`** — single-flight is about SEARCHES, so a manual pick must not become the song's in-flight download and hand the next automatic tune a human's file instead of a search; it still gets the slug, because that is what lands its delivery in the shared blob store and puts its log lines under the partition that asked. Blob serving: on success `platform/poolimport.blob_for()` puts the rip in the content-addressed store, `/api/dl` serves the BLOB and names it in `X-Pool-Path`; a blob-store failure is logged in the job and the output-dir copy is served, so it never looks like a failed tune — the apply arm shares both, and `_apply_one()` gives a pick the same `SystemExit` → `RuntimeError` conversion `_tune_one()` gives a search (`apply_cached` `sys.exit()`s when a blob left the cache). `_job_view`/`_job_public` add `slug`/`waiters` only for hub jobs (and `kind` for both, matching upstream). `_load_poolimport()` resolves `platform/` via `STACK_DIR` or one/two parents up, `None` standalone | header unset ⇒ today's responses key for key; `TUNESTER_BLOBS` unset ⇒ job keeps its own file |
+
+> **2026-12-01 re-vendor (`a310334` → `3b53dca`).** One upstream commit —
+> *"ledger: record what a tune tried, so a human can overrule it"* — the tuner's
+> evidence made readable: every tune writes a per-song **attempt ledger** under
+> `attempts/<song key>` (the delivery store's own key) naming each release it
+> fetched, the file the QC gate judged, the cached blob key + size, and the verdict
+> `result/gate/why` plus the facts behind it; `lookups` reads now return
+> `(payload, INFO)` and `record_scope(sink)` collects them, nested per candidate,
+> so a verdict carries where ITS answer came from; `apply_cached(key, source,
+> outdir)` delivers one ledgered copy on a human's say-so without writing the
+> delivery store; and `web.py` serves `/api/attempts`, `/api/source/<40-hex>` +
+> `/api/delivery/<40-hex>` (original bytes, one `Range` → 206 + `Content-Range`)
+> and `POST /api/apply`.
+>
+> Install: `git merge-file` (current = the vendored copy, base = `a310334`, other
+> = `3b53dca`) gave **0 conflicts** in `pipeline.py`, `sources.py`, `llm.py` and
+> `lookups.py` — and for the first two the merge output IS the installed file
+> (`cmp`-identical), which is the proof the patch set did not move. `web.py` gave
+> **4 conflicts**, all of them the job record, and each resolved to upstream's
+> shape with the hub's slug bookkeeping re-applied INSIDE it (see the next
+> paragraph). `llm.py`, `lookups.py`, `AGENTS.md` and `README.md` are byte-copies
+> of the pin's blobs (md5 `9020983d…`, `b0f712fc…`, `e78c1629…`, `ac073d9a…`;
+> sha256 `f2741b07…`, `ade29810…`, `aaa764e6…`, `68530498…`); upstream's range
+> also touches its own `.env.example`, which is not vendored. `sources.py`,
+> `app.py` and `LICENSE` are byte-identical between the pins (blob md5
+> `1aaaa304…`, `31032fac…`, `2e8b7785…`), so their vendored copies did not move
+> and were not re-merged. Patch set **unchanged in content** for the two patched
+> files upstream left alone — ADDED/REMOVED CONTENT line-SETS under the recipe at
+> the end of `stack/grabbytube/`, identical at both pins: `pipeline.py` 46/2
+> (`bfd66dc4` over `64b8d377`, 3 hunks at both context widths either way, only
+> offsets move: -89→-101, -187→-199, -1829→-2174) and `sources.py` 20/4
+> (`1dff1d35` over `ab2f2d42`, 3 hunks at `-U0` and 2 at default context, offsets
+> identical: -58, -61, -211).
+>
+> `web.py` is the one file whose hub line-SET GREW, and it grew for a reason worth
+> naming rather than hiding: upstream rewrote the machinery the hub's single-flight
+> patch lives ON. `_new_job(name, outdir)` became
+> `_new_job(name, outdir, kind="tune", key="", source="")` with a second execution
+> arm in `_run`, and the `/api/jobs` projection gained `"kind"`. The hub's
+> `_job_record(name, outdir, slug)` therefore had to grow the same parameters
+> (`kind`/`key`/`source`), gain `_apply_one()` (the same `SystemExit` →
+> `RuntimeError` conversion `_tune_one()` gives a search, which `apply_cached`
+> needs too: it `sys.exit()`s on a blob that left the cache), and route the apply
+> arm through it. **The one hub decision in there is that a pick must NOT register
+> in `_PENDING`:** single-flight makes a partition's request for a song the pool is
+> already finding ATTACH to that download, so a manual pick that claimed the slot
+> would hand the next automatic tune a human's file instead of a search — the
+> override leaking into the pipeline sideways, which the whole feature forbids.
+> `platform/tests/test_tunester_ledger.py::test_a_pick_does_not_claim_the_songs_search_slot`
+> locks exactly that (`"ckey" not in apply_job`, `_PENDING` still free for the
+> tune, and the tune still single-flights normally after it). Line-SETS: 193/16
+> (`15421dad` over `9036a1f7`) at `a310334` → 234/28 (`34cca574` over `4260048c`)
+> at `3b53dca`; hunks 9→11 default context, 19→21 at `-U0`. What left the hub's
+> ADDED set is 9 lines (the old `_job_record` docstring/projection lines upstream
+> rewrote), what entered it is 50 — the `kind`/`key`/`source` plumbing, the
+> `_apply_one` wrapper and the apply route's slug block — and the REMOVED side grew
+> by the same 12 lines of upstream text the patch now rewrites. **No gate NAME was
+> added or removed:** the env vocabulary the hub behaviour is keyed on is identical
+> before and after (`STACK_DIR` and `TUNESTER_BLOBS` are hub-only in both, the
+> strings appear 3 and 4 times in both), `X-Partition-Slug` is still the only
+> request header the hub reads, and the only NEW `headers.get(...)` anywhere in the
+> file is `Range` — which a BROWSER sends, not a deployment gate: a header-less GET
+> returns 200 with the whole file, exactly as a header-less request did before.
+> `X-Partition-Slug` does gain a second READ site (the apply route re-uses the same
+> header and the same `SLUG_RE` validation the tune route has). The same check on
+> `pipeline.py` shows the one new env name upstream added is `TUNESTER_ATTEMPTS`
+> (the ledger's row cap, default 40), added to `gen-conf.py`'s `TUNESTER_KEYS` and
+> `.env.example` in this commit so the operator knob reaches the shared pool;
+> `test_answer_store_lifetimes_reach_the_shared_tuner` now proves it arrives when
+> set and stays absent when unset, like the TTL knobs beside it.
+>
+> Verification that the hub contract survived: `platform/tests/`
+> `test_tunester_ledger.py` (21 tests, passes in-image) drives the REAL `_tune`,
+> `apply_cached` and `Handler` over a stubbed world — the ledger records both
+> refusals and the delivery with the gate, the reason, the blob key and the size;
+> `attempts_for` resolves the raw dirty name the tuner was GIVEN and the typed
+> `Artist - Title (YYYY)` it parsed to without asking any service; each candidate's
+> answer provenance is attached to THAT candidate (a `miss` then a `fresh` when the
+> run asked, and the store holds one entry per COPY rather than one answer shared
+> by two releases); a later failed run REPLACES the record instead of leaving
+> yesterday's delivery beside today's refusals; `apply_cached` refuses a source the
+> ledger never attempted and an uncached blob, re-runs the probe, transcode and
+> `check_output` (so an override cannot smuggle in unchecked bytes), names what it
+> overruled in the log, and never writes the delivery store — the no-feedback
+> invariant, tested as "the next automatic tune of the same name still searches".
+> Plus 19 in `test_grabby_sources_routes.py` for the grabby half (see its row).
+> `COPY stack/tunester ./tunester` bakes the docs, so `AGENTS.md`/`README.md`
+> moving with the pin DOES owe an image rebuild.
 
 2026-11-18 re-vendor (`b65948c` → `79ffd99` → `c5df587`: the `lookups.py`
 answer store — one shared TTL cache for every MusicBrainz / AcoustID /

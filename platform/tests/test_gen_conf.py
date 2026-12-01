@@ -398,11 +398,16 @@ def test_answer_store_lifetimes_reach_the_shared_tuner(two, monkeypatch):
     assert pool["TUNESTER_SEARCH_TTL_MINUTES"] == "30"
     # 0 is the kill switch, so the literal 0 has to survive the quoting.
     assert pool["TUNESTER_LLM_TTL_HOURS"] == "0"
+    # The attempt ledger's row cap travels the same way: it is the shared pool's
+    # ledger every partition reads, so an operator's knob has to arrive too.
+    monkeypatch.setenv("TUNESTER_ATTEMPTS", "12")
+    pool = env_of(program_blocks(gen.supervisor_conf(two))["tunester"])
+    assert pool["TUNESTER_ATTEMPTS"] == "12"
     for name in gen.TUNESTER_KEYS:
         monkeypatch.delenv(name, raising=False)
     pool = env_of(program_blocks(gen.supervisor_conf(two))["tunester"])
     for name in ("TUNESTER_LOOKUP_TTL_HOURS", "TUNESTER_SEARCH_TTL_MINUTES",
-                 "TUNESTER_LLM_TTL_HOURS"):
+                 "TUNESTER_LLM_TTL_HOURS", "TUNESTER_ATTEMPTS"):
         assert name not in pool, name
 
 

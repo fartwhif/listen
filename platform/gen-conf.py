@@ -116,6 +116,11 @@ TUNESTER_KEYS = (
     # passthrough name.
     "TUNESTER_LOOKUP_TTL_HOURS", "TUNESTER_SEARCH_TTL_MINUTES",
     "TUNESTER_LLM_TTL_HOURS",
+    # attempt ledger (stack/tunester/pipeline.py): how many releases ONE song's
+    # ledger keeps for the panel to audition. Every partition reads the SAME
+    # shared pool's ledger, so this is a box-wide decision like the lifetimes
+    # above; unset keeps tunester's own default (40).
+    "TUNESTER_ATTEMPTS",
 )
 VAULT_KEYS = (
     "GOOGLE_EMAIL", "GOOGLE_PASSWORD", "VNC_PASSWORD", "VNC_RESOLUTION",

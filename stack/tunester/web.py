@@ -14,11 +14,13 @@ import os
 import re
 import sys
 import threading
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from pipeline import Options, tune
+from pipeline import (Options, apply_cached, attempts_by_key, attempts_for,
+                      delivery_blob, sanitize_name, source_blob, tune)
 from sources import _norm
 
 
@@ -79,6 +81,44 @@ _PENDING: dict[str, dict] = {}
 def _pending_key(name: str) -> str:
     return _norm(name)
 
+
+# Content type per cached-source extension. Everything here is offered IN FULL
+# to a human ear, so the type is whatever the browser can actually play: the
+# video containers are the audio track of a video release pluck (see
+# `pipeline.NZB_VIDEO_EXTS`), and a container a browser cannot play simply
+# downloads, which is also a way to inspect what a gate rejected.
+SOURCE_TYPES = {
+    "mp3": "audio/mpeg",
+    "flac": "audio/flac",
+    "ogg": "audio/ogg",
+    "oga": "audio/ogg",
+    "opus": "audio/ogg",
+    "wav": "audio/wav",
+    "m4a": "audio/mp4",
+    "aac": "audio/aac",
+    "aiff": "audio/aiff",
+    "aif": "audio/aiff",
+    "wma": "audio/x-ms-wma",
+    "mp4": "video/mp4",
+    "m4v": "video/mp4",
+    "mkv": "video/x-matroska",
+    "mov": "video/quicktime",
+    "avi": "video/x-msvideo",
+    "webm": "video/webm",
+    "bin": "application/octet-stream",
+}
+
+
+def _blob_name(path: Path, meta: dict) -> str:
+    """A download name for one cached blob: the name the source served, when the
+    sidecar kept it (it does - the QC gate judges multi-track releases on it),
+    else the blob's own name plus its extension."""
+    name = str(meta.get("name") or "").strip()
+    if not name:
+        ext = str(meta.get("ext") or path.suffix.lstrip(".")).lower()
+        name = f"{path.stem[:16]}.{ext}" if ext else path.stem
+    return sanitize_name(name) or "source"
+
 _JOBS: dict[str, dict] = {}
 _LOCK = threading.Lock()
 
@@ -103,11 +143,18 @@ def _clear_all() -> int:
     return len(jobs)
 
 
-def _job_record(name: str, outdir: Path, slug: str) -> dict:
-    """Build a job and register it as this song's in-flight download. The lock
-    must already be held: _queue_job checks for a running download of the same
-    song and registers this one in the same hold, which is what makes two
-    simultaneous requests for one song produce ONE download instead of two.
+def _job_record(name: str, outdir: Path, slug: str, kind: str = "tune",
+                key: str = "", source: str = "") -> dict:
+    """Build one job record and register it as this song's in-flight download.
+    Two kinds of work share the job machinery: a full search (`tune`), and the
+    manual override of its verdict (`apply_cached`, which needs the song `key`
+    and the source blob `source` the panel was showing). Both are jobs, not
+    synchronous requests: a search is minutes, and even a human-approved
+    re-encode of a cached pluck is a minute of ffmpeg plus a full-decode check -
+    so the poll-then-`/api/dl` contract a client already has works for either.
+    The lock must already be held: _queue_job checks for a running download of
+    the same song and registers this one in the same hold, which is what makes
+    two simultaneous requests for one song produce ONE download instead of two.
     Only hub requests (a slug) register: upstream has nobody to attach to."""
     job = {
         "id": uuid.uuid4().hex[:12],
@@ -120,6 +167,9 @@ def _job_record(name: str, outdir: Path, slug: str) -> dict:
         "title": None,
         "year": None,
         "error": None,
+        "kind": kind,
+        "key": key,
+        "source": source,
     }
     if slug:
         # Hub bookkeeping, added only for a request the gateway labelled with
@@ -130,8 +180,13 @@ def _job_record(name: str, outdir: Path, slug: str) -> dict:
         # count the hub reports; `blob` is the content-addressed copy (see
         # _blobs_dir). ckey is the single-flight lookup key.
         job.update(slug=slug, attached=False, waiters=[], blob=None)
-        job["ckey"] = _pending_key(name)
-        _PENDING[job["ckey"]] = job
+        if kind == "tune":
+            # Single-flight is about SEARCHES. A manual pick is not the song's
+            # in-flight download: it is one partition's decision about a file it
+            # already watched the gates pass on, and a later automatic tune of
+            # that song must still run its own search rather than attach to it.
+            job["ckey"] = _pending_key(name)
+            _PENDING[job["ckey"]] = job
     _JOBS[job["id"]] = job
     return job
 
@@ -165,7 +220,8 @@ def _job_view(job: dict) -> dict:
     and the partitions that attached to its download when the job is the hub's.
     Keyed on the slug rather than on a config flag so a standalone box returns
     exactly the JSON body it returns today."""
-    view = {k: job[k] for k in ("id", "name", "status", "filename", "error")}
+    view = {k: job[k] for k in ("id", "name", "status", "filename", "error",
+                                "kind")}
     if job.get("slug"):
         view["slug"] = job["slug"]
         view["waiters"] = list(job.get("waiters") or [])
@@ -196,6 +252,18 @@ def _tune_one(name: str, outdir: Path, log) -> object:
         raise RuntimeError(f"worker exited (SystemExit {e.code})") from e
 
 
+def _apply_one(job: dict, outdir: Path, log) -> object:
+    """Run one manual pick with the same SystemExit conversion `_tune_one`
+    gives a search: `apply_cached` exits on a blob that is no longer in the
+    cache, and a BaseException escaping into the bookkeeping below would be
+    reported as the pick itself having failed."""
+    try:
+        return apply_cached(job.get("key") or "", job.get("source") or "",
+                            outdir, log=log)
+    except SystemExit as e:
+        raise RuntimeError(f"worker exited (SystemExit {e.code})") from e
+
+
 def _run(job: dict, name: str, outdir: Path) -> None:
     def log(msg: str) -> None:
         if job.get("cancelled"):
@@ -206,7 +274,10 @@ def _run(job: dict, name: str, outdir: Path) -> None:
         print(msg, flush=True)
 
     try:
-        res = _tune_one(name, outdir, log)
+        if job.get("kind") == "apply":
+            res = _apply_one(job, outdir, log)
+        else:
+            res = _tune_one(name, outdir, log)
         job["file"] = str(res.file)
         job["filename"] = res.file.name
         job["artist"] = res.artist
@@ -372,7 +443,7 @@ async function refreshJobs() {
     st.className = 'st ' + j.status;
     st.textContent = j.status;
     const nm = document.createElement('span');
-    nm.textContent = j.name;
+    nm.textContent = (j.kind === 'apply' ? 'pick: ' : '') + j.name;
     li.append(st, nm);
     if (j.status === 'done' && j.filename) {
       const a = document.createElement('a');
@@ -422,6 +493,14 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj) -> None:
         self._send(code, json.dumps(obj).encode(), "application/json")
 
+    def _body(self) -> tuple[dict, str]:
+        """(parsed JSON body, error text); tolerates an empty body."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(length) or b"{}"), ""
+        except json.JSONDecodeError:
+            return {}, "invalid JSON"
+
     def do_GET(self):
         if self.path == "/":
             self._send(200, UI_HTML.encode(), "text/html; charset=utf-8")
@@ -441,6 +520,35 @@ class Handler(BaseHTTPRequestHandler):
                 job = _JOBS.get(m.group(1))
             self._json(200 if job else 404,
                        _job_public(job) if job else {"error": "unknown job"})
+            return
+        # What the tuner decided, for the person who has to live with it. A
+        # library panel polls this, so it is two file reads and no search: see
+        # `attempts_for` for how a NAME is resolved to a ledger.
+        m = re.match(r"^/api/attempts\?(.*)$", self.path)
+        if m:
+            q = urllib.parse.parse_qs(m.group(1))
+            key = (q.get("key") or [""])[0].strip()
+            got = attempts_by_key(key) if key else \
+                attempts_for((q.get("name") or [""])[0])
+            self._json(200 if got else 404,
+                       got or {"error": "no attempt record for that name"})
+            return
+        # One cached SOURCE blob (a candidate's bytes, for auditioning) or one
+        # stored DELIVERY (a cache-hit run's answer). Auditioning serves the
+        # bytes IN FULL, including a FLAC or a video container, with its own
+        # extension's content type: a person judging a version veto has to hear
+        # what the gate heard, not a re-encode of it. Browsers stream
+        # `Content-Type: audio/*` progressively, and the FLAC plucks are tens
+        # of MB, so Range is honored - without it a seeking player downloads the
+        # whole file before it can play.
+        m = re.match(r"^/api/(source|delivery)/([0-9a-f]{40})$", self.path)
+        if m:
+            got = source_blob(m.group(2)) if m.group(1) == "source" \
+                else delivery_blob(m.group(2))
+            if got is None:
+                self._json(404, {"error": "not cached"})
+                return
+            self._serve_blob(*got)
             return
         m = re.match(r"^/api/dl/([\w]+)$", self.path)
         if m:
@@ -472,22 +580,96 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not found"})
 
+    def _serve_blob(self, path: Path, meta: dict) -> None:
+        """Serve a cached blob whole, honoring one Range request."""
+        size = path.stat().st_size
+        ext = str(meta.get("ext") or path.suffix.lstrip(".")).lower()
+        ctype = SOURCE_TYPES.get(ext, "application/octet-stream")
+        start, end, code = 0, size - 1, 200
+        rng = self.headers.get("Range", "")
+        m = re.match(r"^bytes=(\d*)-(\d*)$", rng) if rng else None
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), size - 1)
+            else:  # a suffix range: the last N bytes
+                start = max(0, size - int(m.group(2)))
+            if start > end or start >= size:
+                self._send(416, b"", "text/plain")
+                return
+            code = 206
+        try:
+            length = end - start + 1
+            with open(path, "rb") as f:
+                f.seek(start)
+                body = f.read(length)
+        except OSError:
+            self._json(410, {"error": "file gone"})
+            return
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(body)))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Disposition",
+                         f'inline; filename="{_blob_name(path, meta)}"')
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         if self.path == "/api/clear":
             n = _clear_all()
             print(f"queue cleared: {n} job(s)", flush=True)
             self._json(200, {"cleared": n})
             return
+        # The manual override: re-encode one candidate the recorded run already
+        # fetched and deliver it. See `pipeline.apply_cached` for exactly which
+        # gates a human is replacing here (the search and the version gates -
+        # not the probe, not the output spec) and why the tuner's own delivery
+        # store is left alone, so a pick never silently changes what the next
+        # automatic tune of that song decides.
+        if self.path == "/api/apply":
+            body, err = self._body()
+            if err:
+                self._json(400, {"error": err})
+                return
+            key = str(body.get("key") or "").strip()
+            source = str(body.get("source") or "").strip()
+            if not re.fullmatch(r"[0-9a-f]{40}", key):
+                self._json(400, {"error": "key required (song key)"})
+                return
+            if not re.fullmatch(r"[0-9a-f]{40}", source):
+                self._json(400, {"error": "source required (candidate blob key)"})
+                return
+            name = str(body.get("name") or "").strip()
+            # Hub: the gateway labels the request, and the label is what makes
+            # the finished file land in the SHARED blob store for this
+            # partition to hardlink (see _run's blob arm) and puts the pick's
+            # log lines under the partition that asked for it. It is NOT an
+            # attach target - see _job_record - so a pick cannot make a later
+            # automatic tune of the same song skip its search. No header, no
+            # slug: today's {"id": ...} either way.
+            slug = (self.headers.get("X-Partition-Slug") or "").strip()
+            if slug and not SLUG_RE.match(slug):
+                self._json(400, {"error": "invalid partition slug"})
+                return
+            with _LOCK:
+                job = _job_record(name, self.outdir, slug, kind="apply",
+                                  key=key, source=source)
+            threading.Thread(target=_run, args=(job, name, self.outdir),
+                             daemon=True).start()
+            self._json(202, {"id": job["id"]})
+            return
         if self.path != "/api/tune":
             self._json(404, {"error": "not found"})
             return
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(length) or b"{}")
-            name = str(body.get("name") or "").strip()
-        except json.JSONDecodeError:
-            self._json(400, {"error": "invalid JSON"})
+        body, err = self._body()
+        if err:
+            self._json(400, {"error": err})
             return
+        name = str(body.get("name") or "").strip()
         if not name:
             self._json(400, {"error": "name required"})
             return
