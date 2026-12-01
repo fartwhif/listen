@@ -677,6 +677,13 @@ select {
   background: rgba(68, 212, 107, 0.06);
 }
 
+/* A pick reads as the delivered copy unless something says otherwise: the
+   ledger still calls it REJECTED, because the run that refused it is the record. */
+.src-current .src-size::after {
+  content: ' \00B7  \2713  in use';
+  color: #44d46b;
+}
+
 .src-head {
   display: flex;
   flex-wrap: wrap;

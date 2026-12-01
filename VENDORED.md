@@ -16,8 +16,8 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `76899743f325c571cad3f8810fffb683105109f4` (2026-11-30) | 2 |
-| `stack/grabbytube/` | `fartwhif/GrabbyTube` | `de7efebc2a4f940c67b4936ab8882b192a0c9a36` (2026-12-01) | 8 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `d2c2de298273e573dc91aeee3d1c87a05eae1157` (2026-12-01) | 2 |
+| `stack/grabbytube/` | `fartwhif/GrabbyTube` | `fc508fd70b1d893ba4e9e0441d0010f9e60e735e` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
 | `stack/vault/` | `fartwhif/ytcookies` | `5583968434b77e0ef1e22768a7dd66891fa1ae29` (2026-11-24) | 1 |
@@ -40,7 +40,20 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ 76899743f3
+## `stack/drivepod/` — DrivePod @ d2c2de2
+> **2026-12-01 re-vendor (`76899743f3` → `d2c2de2`).** One upstream commit —
+> *"Revise security policy and supported versions"* — a new `SECURITY.md` and nothing
+> else: no code, no manifest. `SECURITY.md` was copied in as a byte copy of the pin
+> (`cmp` quiet) so the parity check below reports no stray upstream file; it is not
+> `COPY`'d into the image (the Dockerfile takes `stack/drivepod/backend/` and
+> `stack/drivepod/frontend/` only), so **no image rebuild is owed** and the served
+> bundle is unchanged from the `76899743f3` deploy. Patch set **unchanged in content**,
+> measured under the recipe at the end of `stack/grabbytube/`: `server.ts` 118 hub lines
+> md5 `dab04ce5…` added over 13 upstream lines md5 `bde575bf…`, and `app.component.ts`
+> 23 `b9722d3b…` over 9 `fbb0c9c8…` — the same add/rem counts, md5s and hunk numbers
+> (`server.ts` 17 at `-U0`, 11 at default context; `app.component.ts` 10, 9) at **both**
+> pins, every hunk at the same offset, which is what a doc-only range proves.
+
 > **2026-11-30 re-vendor (73c4c8724c → 76899743f3).** Two upstream commits, dependency manifests
 > only: PR #7 (dependabot, merge `6d7eb1df5a`) bumped 25 packages in `frontend/package.json` +
 > `package-lock.json`, and upstream `76899743f3` then **repaired that lock, because the merged one
@@ -526,8 +539,78 @@ tunester, never the stream) and the front partition's bare aliases forward
 still uses `video.thumbnailPath` exactly as index.json carries it — prefixed by
 the backend, so nothing here needed a change.
 
-## `stack/grabbytube/` — GrabbyTube @ de7efeb
+## `stack/grabbytube/` — GrabbyTube @ fc508fd
 
+> **2026-12-01 re-vendor (`de7efeb` → `fc508fd`).** One upstream commit —
+> *"sources: mark the pick, name it, and date it correctly"* — the round that made
+> the override legible after using it. A manual pick was written nowhere the panel
+> could read: the ledger describes the RUN, so the row a person chose still said
+> REJECTED and nothing on the track said which row had become its audio. Upstream
+> therefore grew `mark_tuned(vid, source_key=None)`, storing the picked blob as
+> `tunedSource` in the catalog row and the per-item JSON (and the index entry that
+> copies it), `processor.py`'s reset job writing `"tunedSource": None` beside the
+> `tuned: False` it already wrote, and `GET /tracks/{vid}/sources` handing the value
+> back as `library.tuned_source` — the key the panel's `currentKey` reads FIRST, so a
+> chosen-but-refused row paints `src-current`. Also three bugs found by using the
+> panel: `bit_rate` was read from `now.get("bit_rate")` while `_get_audio_metadata`
+> spells ffprobe's stream value `bitrate` (so the library line never showed the
+> bitrate it had); `posted` is an NZB `pubDate` in EPOCH SECONDS, not a YouTube
+> `uploadDate` YYYYMMDD, so the old slicer printed `posted 1596-29-42` (its helper is
+> gone, replaced by `fmtWhen`); and a landed pick collapsed the panel header to the
+> bare artist, because the name was rebuilt from `artist + year` instead of taken from
+> the apply reply. `static/index.html`'s cache-bust moved 28 → 29.
+>
+> Install: upstream's range is exactly six files (`api/routes.py processor.py
+> tunester.py static/js/app.js static/index.html static/css/style.css`), four of them
+> hub-patched. `git merge-file` (current = the vendored copy at `de7efeb`, base =
+> `de7efeb`, other = `fc508fd`, `-p --diff3`) gave **0 conflicts** in `api/routes.py`,
+> `processor.py`, `tunester.py` and `static/js/app.js`, and for all four the merge
+> output IS the installed file (`cmp`-identical) — which is the proof the patch set
+> did not move. `static/index.html` gave its usual **1** conflict (the `?v=` bump
+> sitting on the line the hub makes relative; resolved by hand to relative + `?v=29`),
+> and `static/css/style.css` merged clean and is a **byte copy of the pin** (`cmp`
+> quiet, 0/0 line-SETS): the new `.src-current .src-size::after` rule needs no hub
+> patch because it is pure CSS with no URL in it. `config.py`, `db.py` and `main.py`
+> are byte-identical between the pins (blob md5 `0ba7e3f1…`, `44487ebf…`, `5b37e18f…`),
+> so their vendored copies did not move and were not re-merged.
+>
+> Patch set **unchanged in content** for every patched file, measured under the recipe
+> at the end of this section (ADDED/REMOVED CONTENT line-SETS, vendored-vs-pin,
+> identical at both pins): `api/routes.py` 31/2 (`9c646ff6` hub lines added over
+> `0444512d` upstream lines), `main.py` 22/0 (`56ae0c1f`, nothing removed), `config.py`
+> 41/0 (`1e4424cb`), `db.py` 39/4 (`d8bc145a` over `9481bef3`), `processor.py` 80/30
+> (`9de8f66e` over `9c97049e`), `tunester.py` 59/16 (`d3fe28ed` over `293fac77`),
+> `static/js/app.js` 13/1 (`3fe63b8e` over `40ae8c9e`). Hunk counts (the separate
+> `grep -c '^@@'` measurement) are `-U0`/default `api/routes.py` 3/3, `main.py` 2/2,
+> `config.py` 5/4, `db.py` 4/3, `processor.py` 14/8, `tunester.py` 10/6, `app.js` 1/1,
+> `static/index.html` 2/2, `static/css/style.css` 0/0 — the same numbers at both pins,
+> with only offsets moving: `api/routes.py` -1024→-1030 (the hub's ledger-route insert
+> shifted by the 6 upstream lines added above it), `processor.py` -668→-673,
+> -702→-707, -704→-709 (the `tunedSource` line upstream added inside the reset job),
+> `tunester.py` -495→-502, -632→-639, -643→-650 (upstream's `mark_tuned` docstring
+> grew 7 lines above the hub's `_slug_header`/`_hardlink_delivery` inserts). Only
+> `static/index.html`'s SETS differ, and only in the two lines upstream itself moved
+> at both ends: `?v=28` → `?v=29` on the hub's relative script line, and the pin's own
+> root-absolute copy of that line on the REMOVED side (`c6826245`/`4117455a` →
+> `04205d50`/`c01f4382`), both 7/2 at both widths.
+>
+> Nothing hub-specific was needed this round: the pick's marker is data in files both
+> deployments already own, and the new `tuned_source` key is one more field on a route
+> the gateway already mounts. Verification: `test_grabby_sources_routes.py` grew 19 →
+> 22 tests — a pick run through the REAL catalog/sidecar/index writers (only ffprobe
+> stood in for) proves `tunedSource` lands in all three, keeps the sidecar's
+> DrivePod-owned keys and `createdAt`, and comes back as `library.tuned_source`; a
+> retune's `mark_tuned(vid)` with no key CLEARS a stale one in catalog and sidecar
+> together; and a wiring test locks the two ends of the contract together (`app.js`
+> reads `lib.tuned_source`, `currentKey` prefers it over the delivered row, the CSS has
+> the `src-current` marker, `posted` goes through `fmtWhen`). `test_reset_source.py`'s
+> fixture now carries `tunedSource` the way a pick leaves it, and its three reset
+> assertions demand it is null in sidecar, index and catalog — "back to source" must
+> not leave a dead pick pointing at a file it no longer has. Platform suite in-image
+> with `LISTEN_TEST_NGINX=1`: **416 passed / 0 skipped** (was 413 at `de7efeb`; +3 in
+> the sources file). `COPY stack/grabbytube ./grabbytube` bakes `static/` and the
+> `.py`, so this pin owes `docker compose build` + `up -d --force-recreate`.
+>
 > **2026-12-01 re-vendor (9df8376 → de7efeb).** One upstream commit —
 > *"sources: show what tunester tried, and let a person overrule it"* — the
 > library's window onto the tuner's evidence: `GET /tracks/{vid}/sources` answers
@@ -781,13 +864,17 @@ default context for most files, so each hunk number names its context width. Mea
 this way at the pins (old → new; `add/rem` md5s, then `-U0`/default hunk counts):
 tunester `pipeline.py` 46/2 `bfd66dc4`/`64b8d377` (3, 3) and `sources.py` 20/4
 `1dff1d35`/`ab2f2d42` (3, 2) unchanged across `a310334` → `3b53dca`, `web.py` 193/16
-`15421dad`/`9036a1f7` → 234/28 `34cca574`/`4260048c` (19→21, 9→11); grabbytube
-`api/routes.py` 31/2 `9c646ff6`/`0444512d` (3, 3), `main.py` 22/0 `56ae0c1f`/empty
-(2, 2), `tunester.py` 57/16 `a01d32db`/`293fac77` → 59/16 `d3fe28ed` (8→10, 4→6),
-`config.py` 41/0 `1e4424cb` (5, 4), `db.py` 39/4 `d8bc145a`/`9481bef3` (4, 3),
-`processor.py` 80/30 `9de8f66e`/`9c97049e` (14, 8), `static/js/app.js` 13/1
-`3fe63b8e`/`40ae8c9e` (1, 1), `static/index.html` 7/2 `276fb142`/`56e3b5cc` →
-`c6826245`/`4117455a` (2, 2). The drivepod pair at `76899743f3` is `server.ts` 118/13
+`15421dad`/`9036a1f7` → 234/28 `34cca574`/`4260048c` (19→21, 9→11); grabbytube, whose
+last two pins are `de7efeb` → `fc508fd`: `api/routes.py` 31/2 `9c646ff6`/`0444512d`
+(3, 3) and `processor.py` 80/30 `9de8f66e`/`9c97049e` (14, 8) and `static/js/app.js`
+13/1 `3fe63b8e`/`40ae8c9e` (1, 1) **unchanged across both**, `main.py` 22/0
+`56ae0c1f`/empty (2, 2), `tunester.py` 57/16 `a01d32db`/`293fac77` → 59/16 `d3fe28ed`
+(8→10, 4→6) → identical at `fc508fd`, `config.py` 41/0 `1e4424cb` (5, 4), `db.py`
+39/4 `d8bc145a`/`9481bef3` (4, 3), `static/index.html` 7/2 `276fb142`/`56e3b5cc` →
+`c6826245`/`4117455a` → `04205d50`/`c01f4382` (2, 2 at every pin: the moved lines are
+upstream's own `?v=` cache-bust, 27→28→29). `static/css/style.css` is NOT in the
+patched set at all: 0/0 at both `de7efeb` and `fc508fd`, the vendored copy a byte copy
+of the pin at each. The drivepod pair at `76899743f3` is `server.ts` 118/13
 `dab04ce5`/`bde575bf` (17, 11) and `app.component.ts` 23/9 `b9722d3b`/`fbb0c9c8`
 (10, 9) — the numbers its 2026-11-30 row quotes, which is why this recipe is the one
 used here.

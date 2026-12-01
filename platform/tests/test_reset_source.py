@@ -82,6 +82,11 @@ SIDECAR = {
     "audioPath": f"{VID}/{VID}.mp3",
     "duration": 12.0,
     "tuned": True,
+    # `tunedSource` is written only by a MANUAL pick (`mark_tuned`), so it is
+    # here the way a pick leaves it: the studio file IS that blob's transcode.
+    # A reset must clear it WITH the file it marked - the track is the YouTube
+    # upload again, and no ledger row may go on claiming to be the library's copy.
+    "tunedSource": "0123456789abcdef0123456789abcdef01234567",
     "createdAt": "2026-01-01T00:00:00+00:00",
     "drivePodOnlyKey": "kept, because nothing here manages it",
 }
@@ -375,6 +380,9 @@ def test_reset_restores_the_kept_master_and_clears_tuned(library):
     assert library["bak"].exists(), "the master must survive its own restore"
     data = json.loads(library["sidecar"].read_text())
     assert data["tuned"] is False
+    assert data["tunedSource"] is None, \
+        "the pick's marker goes with the file it marked: the track is the " \
+        "upload again, so no ledger row may go on claiming to be its copy"
     assert data["title"] == UPLOAD_TITLE and data["author"] == UPLOAD_CHANNEL
     assert leftovers(library) == []
 
@@ -397,10 +405,13 @@ def test_reset_obeys_the_ownership_contract_with_drivepod(library):
     index = json.loads(library["index"].read_text())
     assert [e["videoId"] for e in index] == [VID]
     assert index[0]["tuned"] is False
+    assert index[0]["tunedSource"] is None, \
+        "the index DrivePod reads must not keep a dead pick"
     assert index[0]["createdAt"] == SIDECAR["createdAt"]
     assert index[0]["audioPath"] == SIDECAR["audioPath"]
     catalog = db.load_catalog()
     assert catalog[0]["tuned"] is False
+    assert catalog[0]["tunedSource"] is None, "and neither may the catalog"
     assert catalog[0]["createdAt"] == SIDECAR["createdAt"]
     assert catalog[0]["title"] == UPLOAD_TITLE
 

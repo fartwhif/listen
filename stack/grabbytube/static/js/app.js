@@ -28,12 +28,6 @@ function fmtSize(b) {
   return `${(b / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function fmtUploadDate(d) {
-  if (!d || d.length < 8) return '';
-  const y = d.slice(0, 4), mo = d.slice(4, 6), dy = d.slice(6, 8);
-  return `${y}-${mo}-${dy}`;
-}
-
 function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...opts.headers };
   if (grabbyToken) headers['X-Grabby-Token'] = grabbyToken;
@@ -1264,7 +1258,11 @@ document.addEventListener('click', async (e) => {
       method: 'POST',
       body: JSON.stringify({ key: sourcesKey, source: key }),
     });
-    sourcesTitle.textContent = `${res.artist}${res.year ? ` (${res.year})` : ''}`;
+    // The name the pick gave the track, spelled the way the run head spells it:
+    // `apply` reports artist/title/year separately and the panel's header is the
+    // SONG, not just its artist.
+    sourcesTitle.textContent = `${res.artist}${res.title ? ` - ${res.title}` : ''}` +
+      `${res.year ? ` (${res.year})` : ''}`;
     // The pick is this track's audio now, so re-read the evidence rather than
     // leaving the panel on the state that justified the press: the row just
     // applied is the library's file, and re-applying it costs no fetch.
@@ -1370,7 +1368,11 @@ function srcRow(a, vid, currentKey) {
                  a.duration ? `probed ${Math.round(a.duration)}s` : null,
                  a.anchor ? `anchor ~${Math.round(a.anchor)}s (${a.anchor_from || '?'})`
                           : null,
-                 a.posted ? `posted ${fmtUploadDate(String(a.posted))}` : null]
+                 // `posted` is a release timestamp in epoch SECONDS (an NZB
+                 // pubDate), not a YouTube `YYYYMMDD` uploadDate, so it goes
+                 // through the panel's epoch formatter - slicing 4/2/2 out of
+                 // "1596294249" read as "posted 1596-29-42".
+                 a.posted ? `posted ${fmtWhen(a.posted)}Z` : null]
     .filter(Boolean).join(' \u00b7 ');
   const isCurrent = !!(currentKey && a.key && a.key === currentKey);
   return `
@@ -1411,7 +1413,11 @@ function renderSources(data) {
   }
   sourcesKey = data.key || '';
   const attempts = Array.isArray(data.attempts) ? data.attempts : [];
-  const current = attempts.find(a => a.result === 'delivered');
+  // Which copy the library is holding, in priority order: a manual pick is
+  // recorded on the track (the ledger describes the RUN, and a person ruling on
+  // it does not change that record), else the row this run delivered.
+  const currentKey = (lib.tuned_source ||
+    (attempts.find(a => a.result === 'delivered') || {}).key) || '';
   const head = [
     `${data.artist || ''}${data.title ? ` - ${data.title}` : ''}` +
       `${data.year ? ` (${data.year})` : ''}`,
@@ -1437,7 +1443,7 @@ function renderSources(data) {
       ${srcAnswers(data.answers)}
     </div>
     ${attempts.length ? attempts.map(a => srcRow(a, lib.video_id || '',
-      current && current.key)).join('')
+      currentKey)).join('')
       : '<div class="empty-msg">That run fetched nothing.</div>'}`;
   const refused = attempts.filter(a => a.result !== 'delivered').length;
   sourcesSummary.textContent = `${attempts.length} attempt(s), ${refused} refused`;

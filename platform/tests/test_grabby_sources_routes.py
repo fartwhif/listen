@@ -317,7 +317,14 @@ def land(track_dir, mods, landed=None, old=b"OLD" * 400):
     `_get_audio_metadata` is replaced with an ASYNC stand-in because the real one
     is awaited: a sync lambda returns a coroutine nobody awaits, RuntimeWarnings
     aside, and the duration silently arrives None - which would have made this
-    test assert nothing about the duration the library is told to publish.
+    test assert nothing about the duration the library is told to publish. Its
+    answer uses ffprobe's OWN key spelling (`bitrate`, see
+    `processor._get_audio_metadata`), so a consumer reading the wrong name fails
+    here instead of quietly publishing None.
+
+    `mark_tuned`'s stub records the source key it is handed: which cached blob
+    became this track's file is the only record a MANUAL pick gets, because the
+    ledger describes the run and ruling on it does not change that record.
     """
     track_dir.mkdir(parents=True, exist_ok=True)
     (track_dir / f"{ROW['videoId']}.mp3").write_bytes(old)
@@ -325,13 +332,14 @@ def land(track_dir, mods, landed=None, old=b"OLD" * 400):
     t = mods["tunester"]
 
     async def meta(path):
-        return {"duration": 299.7, "bit_rate": 160000}
+        return {"duration": 299.7, "bitrate": 160000}
 
     t._get_audio_metadata = meta
     t.apply_fixup = lambda vid, track, artist, title, year, dur=None: (
         sink.append(("fixup", vid, artist, title, year, dur))
         or dict(track, author=artist, title=title))
-    t.mark_tuned = lambda vid: sink.append(("tuned", vid))
+    t.mark_tuned = lambda vid, source_key=None: sink.append(("tuned", vid,
+                                                             source_key))
     t.update_index_file = lambda: sink.append(("index",))
     return sink
 
@@ -481,8 +489,10 @@ def test_the_panel_reports_the_library_alongside_the_evidence(tmp_path, monkeypa
         mp3.mkdir(parents=True)
         (mp3 / f"{ROW['videoId']}.mp3").write_bytes(b"ID3" + b"M" * 5000)
 
+        # ffprobe's stream key is `bitrate` (processor._get_audio_metadata); the
+        # route must read THAT name and publish it as `bit_rate`.
         async def meta(path):
-            return {"duration": 299.7, "bit_rate": 160000}
+            return {"duration": 299.7, "bitrate": 160000}
         mods["processor"]._get_audio_metadata = meta
         out = asyncio.run(mods["api.routes"].get_track_sources(ROW["videoId"]))
     assert out["found"] is True and len(out["attempts"]) == 1
@@ -498,7 +508,7 @@ def test_the_panel_reports_the_library_alongside_the_evidence(tmp_path, monkeypa
     assert out["library"] == {"video_id": ROW["videoId"], "artist": "Ministry",
                               "title": "Bad Blood (1999)", "tuned": False,
                               "duration": 299.7, "bit_rate": 160000,
-                              "bytes": 5003}
+                              "tuned_source": None, "bytes": 5003}
     # The evidence shown IS this row's: the name asked about is the row's own
     # tune query.
     assert out["query"] == QUERY
@@ -694,8 +704,10 @@ def test_a_pick_lands_like_a_retune_and_carries_the_partition(tmp_path, monkeypa
     assert got["artist"] == "Ministry" and got["year"] == "1999"
     assert got["duration"] == 299.7 and got["track"]["title"] == "Bad Blood"
     assert landed == [("fixup", ROW["videoId"], "Ministry", "Bad Blood",
-                       "1999", 299.7), ("tuned", ROW["videoId"]), ("index",)], \
-        "the pick goes through the retune path, not a second way"
+                       "1999", 299.7), ("tuned", ROW["videoId"], SOURCE),
+                      ("index",)], \
+        "the pick goes through the retune path, not a second way, and records " \
+        "the blob it chose"
     assert sorted(p.name for p in track_dir.iterdir()) == [
         f"{ROW['videoId']}.mp3"], "no scratch in the folder DrivePod audits"
     assert all(c["headers"] == {"X-Partition-Slug": "family"} for c in calls), \
@@ -770,7 +782,7 @@ def test_the_panel_is_wired_to_the_routes_the_hub_serves(tmp_path):
     assert "btn-source-use" in appjs and "btn-sources-track" in appjs
     # Cache-bust bumped: the gateway serves this file, and a stale copy would
     # ship a panel that posts the wrong shape to a guarded route.
-    assert "app.js?v=28" in html
+    assert "app.js?v=29" in html
     assert 'id="sources-modal"' in html and 'id="sources-body"' in html
     # Escaping checked as a PROPERTY of the panel's own region rather than
     # against hand-copied substrings (which here sliced a range the renderer had
@@ -789,3 +801,112 @@ def test_the_panel_is_wired_to_the_routes_the_hub_serves(tmp_path):
             bad.append((m.group(1), value[:60]))
     assert not bad, f"unescaped attributes in the panel: {bad}"
     assert region.count("escAttr(") >= 4, "the panel stopped escaping at all"
+
+# --------------------------------------------- what a pick leaves on the track
+
+def test_a_pick_records_which_blob_became_the_tracks_audio(tmp_path, monkeypatch):
+    """The ledger describes the RUN; a person overruling it changes no row there.
+
+    So the ONLY place a manual pick is written is the track itself: `tunedSource`
+    in the catalog row, in the per-item JSON and in the index entry that copies
+    it - and `GET /tracks/<vid>/sources` hands it back as `library.tuned_source`,
+    which is what marks the chosen row as this track's audio in the panel. Run
+    against the REAL catalog/sidecar/index writers (only ffprobe is stood in
+    for), because the whole value of the marker is that it survives to the next
+    read.
+    """
+    catalog(tmp_path)
+    answers = scripted(**{
+        "POST /api/apply": http(202, json.dumps({"id": "job7"}).encode()),
+        "GET /api/job/job7": http(200, json.dumps({
+            "status": "done", "file": "/nowhere/x.mp3", "artist": "Ministry",
+            "title": "Bad Blood", "year": "1999",
+            "filename": "Ministry - Bad Blood (1999).mp3"}).encode()),
+        "GET /api/dl/job7": http(200, chunks=[b"ID3" + b"PICK" * 300])})
+    with _tree(monkeypatch, tmp_path, answers=answers) as (mods, calls, cache):
+        track_dir = cache / ROW["videoId"]
+        track_dir.mkdir(parents=True)
+        (track_dir / f"{ROW['videoId']}.mp3").write_bytes(b"OLD" * 400)
+        sidecar = track_dir / f"{ROW['videoId']}.json"
+        sidecar.write_text(json.dumps({
+            **ROW, "createdAt": "2026-01-01T00:00:00+00:00",
+            "drivePodOnlyKey": "kept, because nothing here manages it"}))
+
+        async def meta(path):
+            return {"duration": 299.7, "bitrate": 160000}
+        mods["tunester"]._get_audio_metadata = meta
+        mods["processor"]._get_audio_metadata = meta
+        asyncio.run(mods["tunester"].apply_source(ROW["videoId"], ROW, KEY, SOURCE))
+
+        data = json.loads(sidecar.read_text())
+        assert data["tuned"] is True and data["tunedSource"] == SOURCE
+        assert data["title"] == "Bad Blood (1999)" and data["duration"] == 299.7
+        assert data["drivePodOnlyKey"] == "kept, because nothing here manages it", \
+            "the sidecar is MERGED: DrivePod's own keys survive a pick"
+        assert data["createdAt"] == "2026-01-01T00:00:00+00:00", \
+            "and its ownership marker is not the pick's business"
+        cat = mods["db"].load_catalog()
+        assert cat[0]["tuned"] is True and cat[0]["tunedSource"] == SOURCE, \
+            "the catalog agrees with the sidecar"
+        index = json.loads((cache / "grabby-index.json").read_text())
+        assert index[0]["tunedSource"] == SOURCE, "DrivePod reads the index"
+        assert (track_dir / f"{ROW['videoId']}.mp3").read_bytes() == b"ID3" + b"PICK" * 300
+        out = asyncio.run(mods["api.routes"].get_track_sources(ROW["videoId"]))
+    assert out["library"]["tuned_source"] == SOURCE, \
+        "the panel is told which row became this track's file"
+    assert out["library"]["bit_rate"] == 160000
+
+
+def test_the_next_delivery_clears_a_stale_pick(tmp_path, monkeypatch):
+    """`mark_tuned` is the marker's only writer, so the retune path - which hands
+    it no source key - must clear it. A fresh automatic delivery is explained by
+    that run's own delivered row; a key left over from yesterday's pick would go
+    on marking a REFUSED row as the library's copy, on a file it is not."""
+    catalog(tmp_path)
+    with _tree(monkeypatch, tmp_path) as (mods, calls, cache):
+        track_dir = cache / ROW["videoId"]
+        track_dir.mkdir(parents=True)
+        sidecar = track_dir / f"{ROW['videoId']}.json"
+        sidecar.write_text(json.dumps(dict(ROW, tuned=True, tunedSource=SOURCE)))
+        mods["tunester"].mark_tuned(ROW["videoId"])
+        data = json.loads(sidecar.read_text())
+        assert data["tuned"] is True and data["tunedSource"] is None
+        assert mods["db"].load_catalog()[0]["tunedSource"] is None, \
+            "catalog and sidecar move together"
+
+        mods["tunester"].mark_tuned(ROW["videoId"], SOURCE)
+        assert json.loads(sidecar.read_text())["tunedSource"] == SOURCE
+        assert mods["db"].load_catalog()[0]["tunedSource"] == SOURCE
+
+
+# ------------------------------------------------- the panel's own two readings
+
+def test_the_panel_marks_a_pick_as_current_and_dates_the_row(tmp_path):
+    """The panel's value dies if it cannot say which row IS the library's file.
+
+    The ledger still calls that row REJECTED (the run that refused it is the
+    record), so the only thing that can mark it is the key the track carries; a
+    delivered run needs no such hint and falls back to the delivered row. And a
+    `posted` that prints as `1596-29-42` is a release epoch read as a YouTube
+    YYYYMMDD - a date the owner cannot judge a release on.
+    """
+    appjs = open(os.path.join(GRABBY_DIR, "static", "js", "app.js"),
+                 encoding="utf-8").read()
+    css = open(os.path.join(GRABBY_DIR, "static", "css", "style.css"),
+               encoding="utf-8").read()
+    # The pick's key is preferred to the run's delivered row, and it is the key
+    # spelled the way the route emits it.
+    assert "lib.tuned_source" in appjs, "the route emits tuned_source"
+    pick = re.search(r"const currentKey = \(([^;]*?);", appjs, re.S)
+    assert pick and "tuned_source" in pick.group(1) and \
+        "result === 'delivered'" in pick.group(1), \
+        "currentKey must be the pick first, then the delivered row"
+    assert "srcRow(a, lib.video_id || '',\n      currentKey)" in appjs, \
+        "and that key is what the rows are rendered against"
+    # A pick must not look like an untouched refusal.
+    assert re.search(r"\.src-current \.src-size::after \{[^}]*in use", css), \
+        "the row the library is holding says so"
+    facts = re.search(r"const facts = \[[^;]*?;", appjs, re.S)
+    assert facts and "posted ${fmtWhen(a.posted)}Z" in facts.group(0), \
+        "posted is epoch seconds, so it prints as a date, not 1596-29-42"
+    assert "fmtUploadDate" not in appjs, "the YYYYMMDD slicer is gone with its bug"

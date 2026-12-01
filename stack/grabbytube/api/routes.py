@@ -821,7 +821,13 @@ async def get_track_sources(video_id: str):
         "artist": track.get("author"), "title": track.get("title"),
         "tuned": bool(track.get("tuned")),
         "duration": now.get("duration") or track.get("duration"),
-        "bit_rate": now.get("bit_rate"),
+        # ffprobe's stream key is `bitrate` (see `_get_audio_metadata`); the
+        # field this endpoint names for the panel stays `bit_rate`.
+        "bit_rate": now.get("bitrate"),
+        # A MANUAL pick is recorded on the track, not in the ledger: the ledger
+        # describes the run, and a person ruling on it does not change that.
+        # Without this the panel could not show which refused row became audio.
+        "tuned_source": track.get("tunedSource") or None,
         "bytes": mp3.stat().st_size if mp3.exists() else None,
     }
     return got

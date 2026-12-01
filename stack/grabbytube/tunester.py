@@ -445,19 +445,26 @@ def apply_fixup(vid: str, track: dict, artist: str, title: str,
     logger.info(f"fixup applied to {vid}: {artist} - {display_title}")
 
 
-def mark_tuned(vid: str) -> None:
+def mark_tuned(vid: str, source_key: str | None = None) -> None:
     """Record that the track's audio file was replaced via tunester.
 
     Sets ``tuned: true`` in both the per-item JSON (DrivePod index data)
-    and the catalog.
+    and the catalog. ``source_key`` - the cached source blob of a MANUAL pick -
+    goes in beside it as ``tunedSource``, because tunester's ledger records the
+    RUN and a person overruling it does not change that record: without the key
+    kept here, the panel could never say which refused row became this track's
+    audio. A retune that replaces the file again passes nothing, which clears a
+    stale key - that delivery is explained by the run's own delivered row.
     """
     json_path = settings.output_path / vid / f"{vid}.json"
     if json_path.exists():
         data = json.loads(json_path.read_text())
         data["tuned"] = True
+        data["tunedSource"] = source_key
         json_path.write_text(json.dumps(data, indent=2, ensure_ascii=False))
-    update_track(vid, tuned=True)
-    logger.info(f"marked {vid} as tuned (audio replaced via tunester)")
+    update_track(vid, tuned=True, tunedSource=source_key)
+    logger.info(f"marked {vid} as tuned (audio replaced via tunester"
+                f"{f', from source blob {source_key[:12]}' if source_key else ''})")
 
 
 def clear_tuned(video_ids: list[str] | None = None) -> dict:
@@ -713,7 +720,7 @@ async def apply_source(vid: str, track: dict, key: str, source: str) -> dict:
     duration = (await _get_audio_metadata(
         settings.output_path / vid / f"{vid}.mp3")).get("duration")
     updated = apply_fixup(vid, track, artist, title, year, duration) or track
-    mark_tuned(vid)
+    mark_tuned(vid, source)
     update_index_file()
     logger.info(f"manual apply on {vid}: {artist} - {title} "
                 f"(source blob {source[:12]}, {job.get('filename')})")

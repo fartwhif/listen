@@ -523,6 +523,11 @@ async def process_reset_job(jid: int, job: dict) -> None:
             "audioPath": f"{video_id}/{video_id}.mp3",
             "duration": meta.get("duration", 0),
             "tuned": False,
+            # A manual pick's marker goes with the file it marked: this track is
+            # the YouTube upload again, so no ledger row is "the library's copy"
+            # until the next tune or pick replaces it. (MERGED sidecar, so the
+            # key must be written as null rather than left out.)
+            "tunedSource": None,
             "createdAt": (entry or {}).get("createdAt")
                          or datetime.now(timezone.utc).isoformat(),
         }
