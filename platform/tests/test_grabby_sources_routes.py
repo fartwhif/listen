@@ -782,7 +782,7 @@ def test_the_panel_is_wired_to_the_routes_the_hub_serves(tmp_path):
     assert "btn-source-use" in appjs and "btn-sources-track" in appjs
     # Cache-bust bumped: the gateway serves this file, and a stale copy would
     # ship a panel that posts the wrong shape to a guarded route.
-    assert "app.js?v=29" in html
+    assert "app.js?v=30" in html
     assert 'id="sources-modal"' in html and 'id="sources-body"' in html
     # Escaping checked as a PROPERTY of the panel's own region rather than
     # against hand-copied substrings (which here sliced a range the renderer had
@@ -801,6 +801,36 @@ def test_the_panel_is_wired_to_the_routes_the_hub_serves(tmp_path):
             bad.append((m.group(1), value[:60]))
     assert not bad, f"unescaped attributes in the panel: {bad}"
     assert region.count("escAttr(") >= 4, "the panel stopped escaping at all"
+
+
+def test_a_landed_pick_lets_the_panel_read_again(tmp_path):
+    """`sourcesBusy` is the panel's one-request-at-a-time lock, and `loadSources`
+    opens by REFUSING when it is set. The apply handler therefore had to give up
+    its own claim before asking for the re-read that shows the pick landed: it
+    did not, and a successful press left the panel on the press's own state for
+    the rest of the session - button still "Applying...", every row still
+    disabled, the library line still describing the OLD file - because the
+    innerHTML that re-enables the buttons was never written. Assert the ORDER,
+    not just the presence of the two statements: releasing after the call is the
+    bug, and a `finally` that also clears the flag is no help when the refresh
+    already returned without doing anything.
+    """
+    appjs = open(os.path.join(GRABBY_DIR, "static", "js", "app.js"),
+                 encoding="utf-8").read()
+    region = appjs[appjs.index("const useBtn = e.target.closest('.btn-source-use');"):
+                   appjs.index("function closeSources(")]
+    assert "if (sourcesBusy) return;" in appjs[
+        appjs.index("async function loadSources("):], \
+        "loadSources still refuses while the lock is held - so the ORDER below is load-bearing"
+    release = region.index("sourcesBusy = false;")
+    refresh = region.index("await loadSources(")
+    assert release < refresh, \
+        "the handler must release the lock BEFORE calling loadSources"
+    assert region.count("sourcesBusy = false;") >= 2, \
+        "the failure path still has to release it"
+    assert "buttons.forEach(b => { b.disabled = false; });" in region, \
+        "a failed press re-enables the rows it disabled"
+
 
 # --------------------------------------------- what a pick leaves on the track
 

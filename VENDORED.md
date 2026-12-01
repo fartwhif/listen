@@ -17,7 +17,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
 | `stack/drivepod/` | `fartwhif/DrivePod` | `d2c2de298273e573dc91aeee3d1c87a05eae1157` (2026-12-01) | 2 |
-| `stack/grabbytube/` | `fartwhif/GrabbyTube` | `fc508fd70b1d893ba4e9e0441d0010f9e60e735e` (2026-12-01) | 8 |
+| `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
 | `stack/vault/` | `fartwhif/ytcookies` | `5583968434b77e0ef1e22768a7dd66891fa1ae29` (2026-11-24) | 1 |
@@ -539,7 +539,53 @@ tunester, never the stream) and the front partition's bare aliases forward
 still uses `video.thumbnailPath` exactly as index.json carries it — prefixed by
 the backend, so nothing here needed a change.
 
-## `stack/grabbytube/` — GrabbyTube @ fc508fd
+## `stack/grabbytube/` — GrabbyTube @ 0e6c178
+
+> **2026-12-01 re-vendor (`fc508fd` → `0e6c178`).** One upstream commit —
+> *"sources: release the panel's lock before asking it to re-read"* — found by
+> pressing the feature in a real browser instead of reading it. A landed pick left
+> the panel frozen on the press's own state for the rest of the session: the applied
+> row's button stayed `Applying...`, every other `Use this` stayed disabled, and the
+> library line still described the OLD file, although the library file had already
+> changed under it. Cause: `sourcesBusy` is the panel's one-request-at-a-time lock and
+> `loadSources` opens with `if (sourcesBusy) return;`, and the apply handler called
+> `await loadSources(...)` while still holding that lock — so the refresh returned at
+> once and the `innerHTML` that re-enables the buttons was never written. The `finally`
+> released the flag, which is why nothing else in the app was affected and why the
+> panel still opened fine on the next track: only the re-read the press itself asked
+> for was swallowed. Upstream's fix clears the claim before the call; `loadSources`
+> re-takes it for its own request and clears it in its own `finally`, so the
+> one-at-a-time rule the lock exists for is unchanged. Frontend only: `app.js` + the
+> `?v=29` → `?v=30` cache-bust.
+>
+> Install: `git merge-file` (current = the vendored copy at `fc508fd`, base =
+> `fc508fd`, other = `0e6c178`, `-p --diff3`) gave **0 conflicts** in
+> `static/js/app.js` and its merge output IS the installed file (`cmp`-identical);
+> `static/index.html` gave its usual **1** (the `?v=` bump on the line the hub makes
+> relative — resolved by hand to relative + `?v=30`). Everything else in the tree is
+> byte-identical between the two pins (`api/routes.py` `ab133f6f…`, `processor.py`
+> `34bca42e…`, `tunester.py` `5b73ddcf…`, `config.py` `0ba7e3f1…`, `db.py`
+> `44487ebf…`, `main.py` `5b37e18f…`, `static/css/style.css` `73140316…` by blob md5),
+> so those vendored copies did not move. Patch set **unchanged in content**: `app.js`
+> 13/1 (`3fe63b8e` hub lines added over `40ae8c9e` upstream lines), 1 hunk at `-U0` and
+> 1 at default context, identical at both pins — the hub's patch is only the mount
+> header, which upstream's fix does not touch. `static/index.html` stays 7/2 at both
+> widths, its SETS differing only in the one line upstream moved at both ends
+> (`c6826245`/`4117455a` at `de7efeb` → `04205d50`/`c01f4382` at `fc508fd` →
+> `1d854498`/`2ac19089` at `0e6c178`).
+>
+> `platform/tests/test_grabby_sources_routes.py` grew 22 → 23 tests: the new one reads
+> the apply handler's own region and asserts the ORDER (`sourcesBusy = false;` must
+> appear BEFORE `await loadSources(` in it, with the failure path's release and its
+> `b.disabled = false;` still present) plus the premise the ordering depends on
+> (`loadSources` still refuses while the lock is held) — presence-of-statements checks
+> would have passed on the broken code. Platform suite in-image with
+> `LISTEN_TEST_NGINX=1`: **417 passed / 0 skipped** (416 at `fc508fd`). Live proof after
+> the recreate, as the owner member in headless Chromium over the gateway: pressing
+> `Use this` on a refused row re-read the panel — the header, the library line and the
+> `src-current` marker all followed the new file, and the buttons came back enabled.
+> `COPY stack/grabbytube ./grabbytube` bakes `static/`, so this pin owes a rebuild +
+> recreate.
 
 > **2026-12-01 re-vendor (`de7efeb` → `fc508fd`).** One upstream commit —
 > *"sources: mark the pick, name it, and date it correctly"* — the round that made
@@ -865,16 +911,18 @@ this way at the pins (old → new; `add/rem` md5s, then `-U0`/default hunk count
 tunester `pipeline.py` 46/2 `bfd66dc4`/`64b8d377` (3, 3) and `sources.py` 20/4
 `1dff1d35`/`ab2f2d42` (3, 2) unchanged across `a310334` → `3b53dca`, `web.py` 193/16
 `15421dad`/`9036a1f7` → 234/28 `34cca574`/`4260048c` (19→21, 9→11); grabbytube, whose
-last two pins are `de7efeb` → `fc508fd`: `api/routes.py` 31/2 `9c646ff6`/`0444512d`
-(3, 3) and `processor.py` 80/30 `9de8f66e`/`9c97049e` (14, 8) and `static/js/app.js`
-13/1 `3fe63b8e`/`40ae8c9e` (1, 1) **unchanged across both**, `main.py` 22/0
-`56ae0c1f`/empty (2, 2), `tunester.py` 57/16 `a01d32db`/`293fac77` → 59/16 `d3fe28ed`
-(8→10, 4→6) → identical at `fc508fd`, `config.py` 41/0 `1e4424cb` (5, 4), `db.py`
-39/4 `d8bc145a`/`9481bef3` (4, 3), `static/index.html` 7/2 `276fb142`/`56e3b5cc` →
-`c6826245`/`4117455a` → `04205d50`/`c01f4382` (2, 2 at every pin: the moved lines are
-upstream's own `?v=` cache-bust, 27→28→29). `static/css/style.css` is NOT in the
-patched set at all: 0/0 at both `de7efeb` and `fc508fd`, the vendored copy a byte copy
-of the pin at each. The drivepod pair at `76899743f3` is `server.ts` 118/13
+last three pins are `de7efeb` → `fc508fd` → `0e6c178`: `api/routes.py` 31/2
+`9c646ff6`/`0444512d` (3, 3), `processor.py` 80/30 `9de8f66e`/`9c97049e` (14, 8) and
+`static/js/app.js` 13/1 `3fe63b8e`/`40ae8c9e` (1, 1) **identical at all three**,
+`main.py` 22/0 `56ae0c1f`/empty (2, 2), `tunester.py` 57/16 `a01d32db`/`293fac77` →
+59/16 `d3fe28ed` (8→10, 4→6) → identical at `fc508fd` and `0e6c178`, `config.py` 41/0
+`1e4424cb` (5, 4), `db.py` 39/4 `d8bc145a`/`9481bef3` (4, 3), `static/index.html` 7/2
+`276fb142`/`56e3b5cc` → `c6826245`/`4117455a` → `04205d50`/`c01f4382` → `1d854498`/
+`2ac19089` (2, 2 at every pin: the moved lines are upstream's own `?v=` cache-bust,
+27→28→29→30, on both sides of the diff). `static/css/style.css` is NOT in the patched
+set at all: 0/0 at `de7efeb`, `fc508fd` and `0e6c178`, the vendored copy a byte copy of
+the pin at each. The drivepod pair at `76899743f3` — and unchanged at its `d2c2de2`
+successor, offsets included — is `server.ts` 118/13
 `dab04ce5`/`bde575bf` (17, 11) and `app.component.ts` 23/9 `b9722d3b`/`fbb0c9c8`
 (10, 9) — the numbers its 2026-11-30 row quotes, which is why this recipe is the one
 used here.

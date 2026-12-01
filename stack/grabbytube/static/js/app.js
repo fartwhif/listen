@@ -1263,9 +1263,18 @@ document.addEventListener('click', async (e) => {
     // SONG, not just its artist.
     sourcesTitle.textContent = `${res.artist}${res.title ? ` - ${res.title}` : ''}` +
       `${res.year ? ` (${res.year})` : ''}`;
+    // Release OUR claim before the re-read: `loadSources` is one of the paths
+    // that checks `sourcesBusy`, so a still-set flag made the refresh this
+    // handler asked for return at once - the panel kept the press's own state
+    // (button on "Applying...", every row disabled) for the rest of the session,
+    // because the innerHTML that would have re-enabled the buttons was never
+    // written. `loadSources` sets the flag again for its own request and clears
+    // it in its own `finally`; this handler's `finally` then has nothing of
+    // its left to release, which is the correct end state, not a leak.
     // The pick is this track's audio now, so re-read the evidence rather than
     // leaving the panel on the state that justified the press: the row just
     // applied is the library's file, and re-applying it costs no fetch.
+    sourcesBusy = false;
     await loadSources(vid, sourcesTitle.textContent);
     refreshTracks();
     refreshStats();
