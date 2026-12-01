@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `73c4c8724c7e213cd920a4db7b52889ca91f9737` (2026-11-30) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `76899743f325c571cad3f8810fffb683105109f4` (2026-11-30) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `b1c27088e3e7ce91c2812a8d2d630bf79ab0c7de` (2026-11-18) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `a310334e6ddcdde49bba71bc30555b6903462958` (2026-11-18) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -40,7 +40,41 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ 73c4c8724c
+## `stack/drivepod/` — DrivePod @ 76899743f3
+> **2026-11-30 re-vendor (73c4c8724c → 76899743f3).** Two upstream commits, dependency manifests
+> only: PR #7 (dependabot, merge `6d7eb1df5a`) bumped 25 packages in `frontend/package.json` +
+> `package-lock.json`, and upstream `76899743f3` then **repaired that lock, because the merged one
+> was unsatisfiable**: it moved `@angular/{common,compiler,core}` to 21.2.20, `router` to 21.2.25
+> and `cli` to 21.2.31 but left `@angular/compiler-cli` at 21.2.8 and `forms`/
+> `platform-browser` at 21.2.8 — and Angular's own peer pins are EXACT-version, so `npm ci`
+> ERESOLVE'd (`peer @angular/compiler@"21.2.8" from @angular/compiler-cli@21.2.8` against the
+> locked 21.2.20; `router@21.2.25` peers `core@21.2.25` against 21.2.20). The hub's
+> `frontend-builder` stage was the first to notice, by failing: `npm ci --no-audit --no-fund`
+> exit 1. The fix is regenerating the lock from the untouched `package.json` with the builder
+> image's own npm, which resolves the whole family to **21.2.26** (latest 21.x, self-consistent):
+> `npm ci --dry-run` passes on node:20 (npm 10.8.2, DrivePod's own builder) and node:22
+> (npm 10.9.9, the hub's). Re-running `npm install` over the dependabot lock ERESOLVEs the same
+> way on host npm 11.19, so the conflict is in the lock, not in a resolver version. 572 packages,
+> 137 version moves vs the dependabot set (babel 7.29.7, rollup 4.69.1, vite 7.3.8, esbuild 0.28.1,
+> tslib 2.9.1), 6 dropped, 1 added.
+> `git merge-file` was not needed: the range touches ONLY the two manifests, and both are
+> **byte-copies of the pin** (`cmp`-identical; `package.json 340d0d76…`, `package-lock.json`
+> `00067f50…`) — the hub patches them in, they were never patched. Patch set **unchanged in
+> content**: the two patched files are themselves unchanged across the range (`cmp`), and the
+> vendored-vs-pin sorted non-blank added/removed line-SETS are identical at both pins —
+> `server.ts`: the 118 hub lines md5 `dab04ce5…` added over 13 upstream lines md5 `bde575bf…`
+> removed, 11 hunks at DEFAULT context either way (17 at `-U0`); `app.component.ts`: the 23 hub
+> lines md5 `b9722d3b…` added over 9 upstream lines md5 `fbb0c9c8…` removed, 9 hunks at DEFAULT
+> context either way (10 at `-U0`).
+> **The pin needs an image rebuild, and only for the frontend**: `COPY stack/drivepod/frontend/`
+> `package*.json` feeds the `npm ci` step of `frontend-builder`, which is exactly what was
+> broken. `COPY stack/drivepod/backend/ ./` bakes an unchanged `server.ts`, so the backend and
+> the served `APP_VERSION` are untouched — but the SPA bundle is rebuilt against Angular 21.2.26
+> (`npm ci` + `npm run build --configuration=production` on the standalone tree with this lock →
+> `main-3ORUATXX.js`, 364.60 kB raw / 92.60 kB transfer, `APP_VERSION="1.19.0"` unchanged; the
+> bundle carries the string `21.2.26` and not `21.2.8` — the served file name moves because the
+> vendored tree is compiled in its own stage and differs from that standalone build by the
+> mount-prefix patch, not by the dependency set.)
 
 > **2026-11-30 re-vendor (aa8db2fe → 73c4c8724c).** One upstream commit: the owner's live
 > profile became the SHIPPED default profile. Backend `CONFIG_DEFAULTS` (exported) is now
