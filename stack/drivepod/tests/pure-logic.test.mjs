@@ -434,6 +434,11 @@ console.log('\n== T2 Pure pipeline logic (real compiled code) ==\n');
   // SCENARIO/freeze: every invocation wedges (kill+retry+kill+throw).
   // SCENARIO/plainfail: no .part, non-zero exit — the watchdog must NOT treat
   // an ordinary command failure as a stall, and must never set stalledTwice.
+  // SCENARIO/nowrite: never writes a .part and wedges — the 2026-11-30 shape (a
+  //   child killed at the cap leaves the next attempt's dir empty, so `total > 0`
+  //   meant the ONLY download guard could never fire). Needs startupAllowanceMs.
+  // SCENARIO/nowriteok: writes after a startup delay then finishes — a
+  //   slow-to-start download inside its allowance must NOT be condemned.
   fs.writeFileSync(shimBin, `#!/bin/sh
 N=$(cat "$COUNTER" 2>/dev/null || echo 0); N=$((N + 1)); echo $N > "$COUNTER"
 DIR=""; prev=""
@@ -449,6 +454,16 @@ case "$SCENARIO" in
   freeze)
     head -c $(( N == 1 ? 8000 : 16000 )) /dev/zero > "$DIR/stage1.part"; exec sleep 3600 ;;
   plainfail) exit 1 ;;
+  nowrite) exec sleep 3600 ;;
+  nowriteok) head -c 4000 /dev/zero > "$DIR/stage1.part"; exit 0 ;;
+  # orphan: 1st invocation wedges AFTER starting a background sleep (a
+  #   descendant, exactly like the hub's gate wrapper holding the slot fd); 2nd
+  #   finishes. The stall kill must take the whole group or that descendant
+  #   survives as an init orphan.
+  orphan)
+    head -c 8000 /dev/zero > "$DIR/stage1.part"
+    if [ "$N" = "1" ]; then sleep 3600 & echo $! > "$COUNTER.gpid.$$"; exec sleep 3600; fi
+    head -c 16000 /dev/zero > "$DIR/stage1.part"; exit 0 ;;
 esac
 `);
   fs.chmodSync(shimBin, 0o755);
@@ -512,9 +527,63 @@ esac
   t('exactly two download attempts ran before the ban throw',
     invocations(frzCounter) === 2, `invocations=${invocations(frzCounter)}`);
 
+  // (e) NO .part EVER + a wedged child — the 2026-11-30 hole. Before the
+  // `total === 0` branch the watchdog could only stall a child that had ALREADY
+  // written bytes, and a download has no other guard (the caller's exec timeout
+  // cannot fire while a wedged child is alive), so two such children froze both
+  // hub yt-dlp tokens for 5.5 h while everything queued behind them timed out.
+  const nwDir = path.join(CACHE_DIR, 'stall-nowrite');
+  const nwCounter = path.join(shimDir, 'nw.txt');
+  let nwErr = null;
+  await withShim('nowrite', nwCounter, () =>
+    timed(server.safeExecWithStallWatchdog(cmd('nw', nwDir), 't-nowrite', nwDir,
+      { stallWindowMs: win, pollMs: poll, startupAllowanceMs: 300 }))
+      .catch(e => { nwErr = e; }));
+  t('a child that never writes a .part IS a stall: killed, retried, then the ban trigger',
+    !!nwErr && nwErr.stalledTwice === true && invocations(nwCounter) === 2,
+    `invocations=${invocations(nwCounter)} err=${nwErr ? nwErr.message : 'no throw'}`);
+
+  // (f) The allowance must protect a slow start: this child writes at ~600 ms —
+  // later than the stall window but deep inside the allowance — and exits 0.
+  const slDir = path.join(CACHE_DIR, 'stall-slowstart');
+  const slCounter = path.join(shimDir, 'sl.txt');
+  let slowErr = null;
+  try {
+    await withShim('nowriteok', slCounter, () =>
+      timed(server.safeExecWithStallWatchdog(cmd('sl', slDir), 't-slow', slDir,
+        { stallWindowMs: 200, pollMs: 100, startupAllowanceMs: 15_000 })));
+  } catch (e) { slowErr = e; }
+  t('a download that starts after the stall window but inside its allowance is NOT stalled',
+    slowErr === null && invocations(slCounter) === 1,
+    `invocations=${invocations(slCounter)} err=${slowErr ? slowErr.message : 'none'}`);
+
+  // (g) The kill is a GROUP kill. The 1st invocation leaves a live background
+  // `sleep` (the same shape as the hub's gate wrapper, which holds the slot on an
+  // fd the child inherits); if only the direct child dies, that descendant becomes
+  // an init orphan that nobody can reach again.
+  const orDir = path.join(CACHE_DIR, 'stall-orphan');
+  const orCounter = path.join(shimDir, 'or.txt');
+  let orErr = null;
+  await withShim('orphan', orCounter, () =>
+    timed(server.safeExecWithStallWatchdog(cmd('or', orDir), 't-orphan', orDir, { stallWindowMs: win, pollMs: poll }))
+      .catch(e => { orErr = e; }));
+  const orphanPid = parseInt(fs.readdirSync(shimDir).find(f => f.startsWith('or.txt.gpid.')).trim(), 10);
+  const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  let orphanGone = false;
+  for (let i = 0; i < 50 && !orphanGone; i++) { orphanGone = !isAlive(orphanPid); if (!orphanGone) await new Promise(r => setTimeout(r, 100)); }
+  t('the orphan-shaped descendant is reaped by the stall kill (group, not single child)',
+    orErr === null && invocations(orCounter) === 2,
+    `invocations=${invocations(orCounter)} err=${orErr ? orErr.message : 'none'}`);
+  t('the stall kill takes the WHOLE GROUP — the descendant is gone, not an init orphan',
+    orphanGone, `descendant pid ${orphanPid} still alive after the watchdog fired`);
+
+
   fs.rmSync(stubDir, { recursive: true, force: true });
   fs.rmSync(recovDir, { recursive: true, force: true });
   fs.rmSync(frzDir, { recursive: true, force: true });
+  fs.rmSync(nwDir, { recursive: true, force: true });
+  fs.rmSync(slDir, { recursive: true, force: true });
+  fs.rmSync(orDir, { recursive: true, force: true });
 }
 
 // ── 13. twice-stalled item is BANNED durably (the frozen-queue fix) ──
@@ -1795,6 +1864,68 @@ exit 0`);
   } finally {
     await cleanup21();
   }
+}
+
+// ── 22. runInOwnGroup — a deadline that reaps the WHOLE GROUP ──
+// Why this exists: `exec`'s timeout signals only its direct child. In the hub
+// every yt-dlp call runs behind `platform/ytdlgated`, a gate wrapper that waits
+// for a token and holds it on an fd the child inherits. Killing only the direct
+// child orphaned that wrapper — and the token — to init, where it queued forever:
+// 2026-11-30 saw two wedged downloads hold both tokens while ~100 orphaned
+// wrappers piled up and 1 231 harvest scrapes died at this very deadline.
+{
+  const isAlive22 = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const waitGone22 = async (pid) => {
+    for (let i = 0; i < 60; i++) { if (!isAlive22(pid)) return true; await new Promise(r => setTimeout(r, 100)); }
+    return false;
+  };
+  const dir22 = path.join(CACHE_DIR, 'groupkill');
+  fs.mkdirSync(dir22, { recursive: true });
+  const marker22 = path.join(dir22, 'pids');
+  // Spawns a background sleep (a descendant in the same process group), records
+  // its pid, then wedges in the foreground — the gate wrapper's shape.
+  fs.writeFileSync(path.join(dir22, 'wedge.sh'), `#!/bin/sh
+sleep 3600 & echo $! > "$MARKER.gpid"
+exec sleep 3600
+`);
+  fs.chmodSync(path.join(dir22, 'wedge.sh'), 0o755);
+
+  const r22 = await server.runInOwnGroup(`MARKER="${marker22}" sh "${dir22}/wedge.sh"`, 500);
+  const descPid = parseInt(fs.readFileSync(`${marker22}.gpid`, 'utf-8').trim(), 10);
+  const descGone = await waitGone22(descPid);
+  t('deadline reports timedOut (so safeExec still yields err.killed)',
+    r22.timedOut === true && r22.code === null, `timedOut=${r22.timedOut} code=${r22.code}`);
+  t('the deadline reaps the DESCENDANT too — no init orphan survives the timeout',
+    descGone, `descendant pid ${descPid} survived the group kill`);
+
+  const clean22 = await server.runInOwnGroup('echo hello; echo oops >&2', 5000);
+  t('a clean exit is code 0 with both streams captured, timedOut false',
+    clean22.code === 0 && clean22.timedOut === false && clean22.stdout.trim() === 'hello' && clean22.stderr.trim() === 'oops',
+    `code=${clean22.code} stdout=${JSON.stringify(clean22.stdout)} stderr=${JSON.stringify(clean22.stderr)}`);
+
+  const fail22 = await server.runInOwnGroup('echo bad >&2; exit 7', 5000);
+  t('a non-zero exit surfaces its code with no timeout claim',
+    fail22.code === 7 && fail22.timedOut === false && fail22.stderr.trim() === 'bad',
+    `code=${fail22.code} timedOut=${fail22.timedOut}`);
+
+  // maxBuffer: growth must STOP and the caller must still see what it holds —
+  // what promisify(exec) did (bounded buffer + an ERR_… code) instead of an
+  // unbounded append.
+  // One stream chunk (64 KiB) of slack is the HONEST bound: the last read that
+  // arrives before the flag is set can land whole, so the retained bytes stop at
+  // maxBuffer + one chunk no matter how much the command prints.
+  const line89 = '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789';
+  const spew = (n) => `i=0; while [ $i -lt ${n} ]; do echo ${line89}; i=$((i+1)); done`;
+  const big22 = await server.runInOwnGroup(spew(200), 20000, 2048);   //  20.2 kB out
+  const huge22 = await server.runInOwnGroup(spew(1600), 20000, 2048); // 161.6 kB out
+  const CHUNK = 65536;
+  t('stdout past maxBuffer is flagged on both sizes',
+    big22.stdoutOverflow === true && huge22.stdoutOverflow === true,
+    `overflow 200=${big22.stdoutOverflow} 1600=${huge22.stdoutOverflow}`);
+  t('retained stdout stays BOUNDED — maxBuffer + one chunk, whatever the volume',
+    big22.stdout.length > 2048 && big22.stdout.length <= 2048 + CHUNK
+      && huge22.stdout.length > 2048 && huge22.stdout.length <= 2048 + CHUNK,
+    `len 200=${big22.stdout.length} 1600=${huge22.stdout.length} bound=${2048 + CHUNK}`);
 }
 await prisma.$disconnect();
 console.log(fail === 0 ? `\nT2 PASS — ${pass} assertions\n` : `\nT2 FAIL — ${fail}/${pass + fail} failed\n`);

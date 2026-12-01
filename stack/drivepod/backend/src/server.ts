@@ -10,13 +10,80 @@ import bodyParser from 'body-parser';
 import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
-import { exec, spawn } from 'child_process';
-import { promisify } from 'util';
+import { spawn } from 'child_process';
 import https from 'https';
 import compression from 'compression';
 import type { Request, Response, NextFunction } from 'express';
 
-const execPromise = promisify(exec);
+// exec's maxBuffer, kept explicit so the group-kill runner below reproduces the
+// cap `promisify(exec)` enforced on both streams.
+const MAX_EXEC_BUFFER = 50 * 1024 * 1024;
+
+/**
+ * Outcome of a bounded command run through `runInOwnGroup`. `timedOut` is true
+ * only when our own deadline fired; `stdoutOverflow` when stdout crossed
+ * `maxBuffer` — the condition `promisify(exec)` reported by throwing with
+ * `code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'`. `error` is set only when the
+ * spawn itself failed (ENOENT/EACCES), i.e. the child never ran.
+ */
+export interface GroupRunResult {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  stdoutOverflow: boolean;
+  error?: Error;
+}
+
+/**
+ * Run `/bin/sh -c cmd` in its OWN process group, capturing stdout/stderr up to
+ * `maxBuffer`, with a deadline that kills the WHOLE GROUP.
+ *
+ * `exec`'s timeout SIGTERMs only its direct child. In the hub every yt-dlp call
+ * goes through the concurrency gate (`platform/ytdlgated`), a wrapper that waits
+ * for a token and holds it on an fd the child inherits. Killing only the direct
+ * child left that wrapper — and the token — alive as an orphan of init, queuing
+ * forever behind whoever froze. Observed 2026-11-30: two wedged downloads held
+ * both tokens, ~100 orphaned wrappers piled up behind them, and every harvest
+ * scrape died at THIS deadline (`grep -c "killed after 120s"` = 1 244 in one log
+ * rotation) while the round took 4 h 54 min and added 0 videos. A group kill
+ * takes the wrapper, the gate and yt-dlp down with the caller, so a command that
+ * hits its deadline can never strand the gate.
+ */
+export function runInOwnGroup(cmd: string, timeoutMs?: number, maxBuffer: number = MAX_EXEC_BUFFER): Promise<GroupRunResult> {
+  return new Promise(resolve => {
+    const child = spawn('/bin/sh', ['-c', cmd], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let stdoutOverflow = false;
+    let timedOut = false;
+    let deadline: ReturnType<typeof setTimeout> | null = null;
+    const clearDeadline = () => { if (deadline) { clearTimeout(deadline); deadline = null; } };
+    const reap = () => {
+      // A negative pid addresses the child's whole process group; ESRCH just
+      // means everyone already exited. (pid is undefined only if spawn itself
+      // failed, in which case there is no group to reap.)
+      if (child.pid === undefined) return;
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    };
+    if (timeoutMs) deadline = setTimeout(() => { timedOut = true; reap(); }, timeoutMs);
+    const cap = (stream: 'stdout' | 'stderr') => (d: Buffer) => {
+      if (stream === 'stderr') { stderr += d; return; }
+      // Past the cap, STOP accumulating: memory stays bounded and the caller
+      // still gets the bytes it already holds on the error (`err.stdout`), which
+      // is what `promisify(exec)` did too. No kill here — a listing caller is the
+      // one that can legitimately overflow, and its deadline is the real guard.
+      if (stdoutOverflow) return;
+      stdout += d;
+      if (stdout.length > maxBuffer) stdoutOverflow = true;
+    };
+    child.stdout.on('data', cap('stdout'));
+    child.stderr.on('data', cap('stderr'));
+    child.on('error', err => { clearDeadline(); resolve({ stdout, stderr, code: null, signal: null, timedOut, stdoutOverflow, error: err }); });
+    child.on('close', (code, signal) => { clearDeadline(); resolve({ stdout, stderr, code, signal, timedOut, stdoutOverflow }); });
+  });
+}
 
 if (!process.env.CACHE_DIR) {
   console.error('❌ CACHE_DIR not set. Create .env file from .env.example');
@@ -102,19 +169,46 @@ if (!fs.existsSync(INDEX_JSON_PATH) || !fs.existsSync(PROGRESS_JSON_PATH)) {
 const upload = multer({ storage: multer.memoryStorage() });
 
 // === SAFE EXEC WITH FULL ERROR LOGGING ===
+/**
+ * Run a shell command with a deadline, full failure logging, and a timeout that
+ * reports exactly like `promisify(exec)` did (`err.killed === true`, same message
+ * shape), so every existing caller's timeout handling is unchanged. The kill
+ * itself is a GROUP kill — see `runInOwnGroup` for why that is load-bearing.
+ */
 async function safeExec(cmd: string, context: string, timeoutMs?: number): Promise<{ stdout: string; stderr: string }> {
   try {
-    const opts: { maxBuffer: number; timeout?: number } = { maxBuffer: 50 * 1024 * 1024 };
-    if (timeoutMs) opts.timeout = timeoutMs;
-    const result = await execPromise(cmd, opts);
+    const result = await runInOwnGroup(cmd, timeoutMs);
+    if (result.error) throw result.error;
+    if (result.timedOut) {
+      throw Object.assign(
+        new Error(`Command failed: ${cmd}\nKilled after ${Math.round((timeoutMs || 0) / 1000)}s`),
+        { killed: true, signal: result.signal, code: null, stdout: result.stdout, stderr: result.stderr }
+      );
+    }
+    if (result.stdoutOverflow) {
+      throw Object.assign(new Error('stdout maxBuffer length exceeded'), {
+        code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+        killed: false,
+        signal: result.signal,
+        stdout: result.stdout,
+        stderr: result.stderr
+      });
+    }
+    if (result.code !== 0) {
+      throw Object.assign(
+        new Error(`Command failed: ${cmd}\n${result.stderr}`.trimEnd()),
+        { code: result.code, signal: result.signal, killed: false, stdout: result.stdout, stderr: result.stderr }
+      );
+    }
     return { stdout: result.stdout || '', stderr: result.stderr || '' };
-  } catch (err: any) {
-    const timedOut = err.killed && timeoutMs ? ` (killed after ${Math.round(timeoutMs / 1000)}s)` : '';
+  } catch (err: unknown) {
+    const e = err as { killed?: boolean; stdout?: string; stderr?: string; message?: string };
+    const timedOut = e.killed && timeoutMs ? ` (killed after ${Math.round(timeoutMs / 1000)}s)` : '';
     console.error(`❌ [${context}] Command failed${timedOut}`);
     console.error(`   Command: ${cmd}`);
-    if (err.stdout) console.error(`   stdout: ${err.stdout}`);
-    if (err.stderr) console.error(`   stderr: ${err.stderr}`);
-    console.error(`   Error: ${err.message}`);
+    if (e.stdout) console.error(`   stdout: ${e.stdout}`);
+    if (e.stderr) console.error(`   stderr: ${e.stderr}`);
+    console.error(`   Error: ${e.message}`);
     throw err;
   }
 }
@@ -129,6 +223,18 @@ async function safeExec(cmd: string, context: string, timeoutMs?: number): Promi
 // so a transient stall costs nothing). Any growth resets the window, so a
 // download that slowly keeps moving never times out regardless of total size.
 const STALL_WINDOW_MS = 10 * 60 * 1000; // no data movement for 10 min → dead
+// A child that has written NOTHING for this long is wedged, not slow — and a
+// download has NO other guard, because the caller's exec timeout cannot fire
+// while a wedged child is alive. Kept separate from STALL_WINDOW_MS so the two
+// failure shapes stay independently tunable and so a bounded queue wait at the
+// hub's yt-dlp gate is never mistaken for a stall. Generous on purpose (30 min
+// against a startup — slot hand-off, `.part` pre-clean, format resolve, POT
+// generation, first byte — that the harvest's own 120 s scrape deadline proves
+// completes in seconds at the cap: the scrapes share the same gate, POT provider
+// and resolver, and succeed by the thousands). Killing a legitimately slow
+// download costs one `--continue` resume; leaving a true wedge alive costs every
+// caller queued behind it (2026-11-30: 1 231 timed-out scrapes, 4 h 54 min round).
+const STALL_STARTUP_ALLOWANCE_MS = 30 * 60 * 1000;
 const POLL_INTERVAL_MS = 30_000;
 // Process-local circuit breaker for the stall BAN (item-level ban is
 // collateral damage during an ISP/CDN outage): a twice-stalled item may only
@@ -172,8 +278,10 @@ export function measurePartBytesRecursive(dir: string): number {
  * Run a command under a file-growth watchdog. While the child runs, polls the
  * total size of every `.part` file under `watchDir` (recursive — yt-dlp nests
  * them in `{id}/`), killing the child and re-running once when they do not grow
- * within STALL_WINDOW_MS (yt-dlp --continue resumes from the .part). Returns normally on success; throws the
- * first error on non-timeout failure or a second stall/timeout.
+ * within STALL_WINDOW_MS (yt-dlp --continue resumes the .part), OR when it has
+ * produced NO `.part` at all for STALL_STARTUP_ALLOWANCE_MS + STALL_WINDOW_MS.
+ * Returns normally on success; throws the first error on non-timeout failure or a
+ * second stall/timeout.
  */
 export async function safeExecWithStallWatchdog(
   cmd: string,
@@ -181,27 +289,48 @@ export async function safeExecWithStallWatchdog(
   watchDir: string,
   // Tunable (defaults to the production constants) so tests can exercise the
   // kill-and-retry-then-ban path in seconds instead of the 20-min default.
-  opts: { stallWindowMs?: number; pollMs?: number } = {}
+  opts: { stallWindowMs?: number; pollMs?: number; startupAllowanceMs?: number } = {}
 ): Promise<{ stdout: string; stderr: string }> {
   const stallWindowMs = opts.stallWindowMs ?? STALL_WINDOW_MS;
   const pollMs = opts.pollMs ?? POLL_INTERVAL_MS;
+  // A child that has written NOTHING gets this much slack before the no-.part
+  // rule condemns it: the allowance is measured from the START OF THIS
+  // INVOCATION, so time a caller spent queued at the hub's yt-dlp gate (which can
+  // legitimately exceed the stall window) never counts as a stall.
+  const startupAllowanceMs = Math.max(1, opts.startupAllowanceMs ?? STALL_STARTUP_ALLOWANCE_MS);
   // NOTE: a stall *inside one invocation* (kill + --continue retry + kill) is
   // NOT proof the item is dead — during an ISP/CDN outage every item's retry
   // freezes on the same dead link. The ban therefore goes through the
   // consecutiveStallBans circuit breaker in downloadAndProcessVideo's catch,
   // not from this wrapper.
   const runOnce = () => new Promise<{ stdout: string; stderr: string; stalled: boolean }>((resolve, reject) => {
-    const child = spawn('/bin/sh', ['-c', cmd]);
+    // Own process group, so the stall kill below reaches the hub's gate wrapper
+    // and not just its `/bin/sh` parent: killing only the direct child left the
+    // wrapper — and the token it holds on an inherited fd — alive as an init
+    // orphan, which is how both tokens stayed frozen for 5.5 h on 2026-11-30.
+    const child = spawn('/bin/sh', ['-c', cmd], { detached: true });
     let stdout = '';
     let stderr = '';
     let lastSize = -1;
     let lastGrowth = Date.now();
+    const started = Date.now();
+    // Negative pid = the child's whole group; ESRCH just means they already left.
+    const reap = () => { if (child.pid === undefined) return; try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } };
     const timer = setInterval(() => {
       const total = measurePartBytesRecursive(watchDir);
       if (total > lastSize) { lastSize = total; lastGrowth = Date.now(); }
-      else if (lastSize > 0 && Date.now() - lastGrowth >= stallWindowMs) {
+      else if (total === 0) {
+        // Nothing on disk yet. Legitimate for the first moments of a real download
+        // (resolve format → open connection → create the .part), so this clock
+        // starts here rather than at the queue wait.
+        if (Date.now() - started >= startupAllowanceMs + stallWindowMs) {
+          clearInterval(timer);
+          reap();
+          resolve({ stdout, stderr, stalled: true });
+        }
+      } else if (Date.now() - lastGrowth >= stallWindowMs) {
         clearInterval(timer);
-        child.kill('SIGKILL');
+        reap();
         resolve({ stdout, stderr, stalled: true });
       }
     }, pollMs);
@@ -288,6 +417,9 @@ let harvestStatus = {
   totalVideosThisRun: 0,
   channelsProcessed: 0,
   totalChannels: 0,
+  // Scrape failures this round: a round that found nothing because discovery was
+  // broken must be distinguishable from a round that genuinely found nothing.
+  scrapeFailures: 0,
   lastUpdate: null as string | null
 };
 
@@ -1795,7 +1927,20 @@ async function scrapeTab(channelId: string, tab: string, maxDays: number, scrape
         }
       })
       .filter(item => item !== null);
-  } catch {
+  } catch (err: unknown) {
+    // A failed scrape is NOT "no new videos". Without this line a timed-out scrape
+    // looked exactly like a channel with nothing new, and the round just moved on
+    // (2026-11-30: 1 231 scrapeTab timeouts in one log rotation, none of them
+    // visible from the harvest's own accounting). safeExec has already printed the
+    // full command and the child's stderr.
+    harvestStatus.scrapeFailures++;
+    let reason = 'error';
+    if (err && typeof err === 'object') {
+      if ('code' in err && typeof err.code === 'string') reason = err.code;
+      else if ('killed' in err && err.killed) reason = 'timeout';
+      else if ('code' in err && typeof err.code === 'number') reason = `exit ${err.code}`;
+    }
+    console.warn(`🚨 [Discovery] scrapeTab ${tab} for ${channelId} failed (${reason}) — this channel's new uploads were NOT scanned`);
     return [];
   }
 }
@@ -1808,6 +1953,12 @@ async function performIgnoreSweep(channelId: string) {
   console.log(`🛡️ [IGNORE SWEEP] Starting for ${channelRecord.title} (${channelId})`);
 
   const maxDaysForSweep = 365 * 2;
+  // The sweep re-scrapes with a 2-year window, so for a channel with many uploads
+  // this is a FULL playlist scrape (no `--playlist-items` cap) and can exceed the
+  // 120 s discovery deadline. Acceptable HERE, and must not be "fixed" by raising
+  // the timeout: what it saw is added and the sweep is one-shot per channel
+  // (`ignoreScrapeDone`), so a truncated list costs nothing but a later re-scan.
+  // Discovery — where a truncated playlist silently loses candidates — keeps the cap.
   const items = await getLatestVideosAlternative(channelId, maxDaysForSweep, true);
 
   let count = 0;
@@ -2681,6 +2832,7 @@ export async function harvestAndPurge() {
       totalVideosThisRun: 0,
       channelsProcessed: 0,
       totalChannels: 0,
+      scrapeFailures: 0,
       lastUpdate: new Date().toISOString()
     };
 
@@ -2976,6 +3128,11 @@ export async function harvestAndPurge() {
     harvestStatus.isRunning = false;
     harvestStatus.activeItems = [];
     harvestStatus.lastUpdate = new Date().toISOString();
+    const roundMs = harvestStatus.startTime ? Date.now() - Date.parse(harvestStatus.startTime) : 0;
+    const degraded = harvestStatus.scrapeFailures > 0
+      ? ` ⚠️ ${harvestStatus.scrapeFailures} scrape(s) FAILED (timeout/error) — discovery degraded, not empty`
+      : '';
+    console.log(`📊 [${logTimestamp()}] Round: ${harvestStatus.channelsProcessed}/${harvestStatus.totalChannels} channels, ${harvestStatus.totalVideosThisRun} videos seen, ${harvestStatus.processedVideos} inserted in ${Math.round(roundMs / 1000)}s${degraded}`);
     console.log(`🏁 [${logTimestamp()}] === HARVEST FINISHED ===\n`);
   }
 }
@@ -2995,7 +3152,12 @@ app.get('/api/config', async (_, res) => {
   const preferredMono = await getConfig('preferredMono', 'false');
   const autoPurgeDays = await getConfig('autoPurgeDays', '30');
   const userAgent = await getConfig('userAgent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36');
+  // The badge must answer "does harvest have cookies?", which in the hub means the
+  // vault's exported jar (COOKIES_FILE), not the `cookies` config row — that row is
+  // only what a standalone install uploaded. Reading the row alone showed "No
+  // cookies loaded" while every scrape ran with a real jar.
   const cookieContent = await getCookies();
+  const cookieFileInUse = effectiveCookiesFile();
 
   const limitEnabled = await getConfig('limitEnabled', 'false');
   const limitVideos = await getConfig('limitVideos', '2');
@@ -3023,7 +3185,7 @@ app.get('/api/config', async (_, res) => {
     preferredMono: preferredMono === 'true',
     autoPurgeDays: parseInt(autoPurgeDays),
     userAgent,
-    hasCookies: !!cookieContent.trim(),
+    hasCookies: !!cookieContent.trim() || cookieFileInUse !== null,
     lastPlayedVideoId: currentVideoId || null,
     limitEnabled: limitEnabled === 'true',
     limitVideos: parseInt(limitVideos),

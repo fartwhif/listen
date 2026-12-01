@@ -229,6 +229,13 @@
   replaced by a derivation from an index it actually read; `writeShuffleBag` is
   sibling-temp + rename + no-op-on-identical, like `index.json`/`progress.json`.
   T2 §21 is the gate.
+- **The Settings-tab cookie badge answers the question it is asked** (2026-11-30):
+  `/api/config`'s `hasCookies` reported only the uploaded `cookies` Config row, which the
+  hub never populates (its jar is the vault's exported `COOKIES_FILE`), so the tab said
+  "No cookies loaded" while every scrape ran with a real jar. It is now
+  `!!cookieContent.trim() || effectiveCookiesFile() !== null` — the row OR the file harvest
+  would actually pass to yt-dlp. Don't move it back to the row alone: the two readers must
+  agree about what harvest is using.
 - **GrabbyTube tracks display the real artist via per-artist placeholder
   channels** (`channelId` = `UCGrabbyTube` + base64url(author), `title` =
   artist; bare `UCGrabbyTube` when no author). The SPA/head unit render
@@ -386,11 +393,26 @@
   (`measurePartBytesRecursive`) every `POLL_INTERVAL_MS` (30 s) — recursive
   matters: a top-level-only scan reads 0 for yt-dlp's nested `{id}/ layout and
   mis-flags a healthy download as stalled (now a T2 assertion).
-  NO GROWTH for `STALL_WINDOW_MS` (10 min) → SIGKILL the child + ONE retry
-  (yt-dlp `--continue` resumes the `.part`, so a transient stall costs
-  nothing). Any growth resets the window, so a large-but-slow download over a
-  bad link NEVER times out regardless of total size. Rationale: a fixed
-  `timeoutMs` would kill legitimate slow big downloads.
+  NO GROWTH for `STALL_WINDOW_MS` (10 min) → SIGKILL the child's **whole process
+  group** + ONE retry (yt-dlp `--continue` resumes the `.part`, so a transient stall
+  costs nothing). Any growth resets the window, so a large-but-slow download over a
+  bad link NEVER times out regardless of total size. Rationale: a fixed `timeoutMs`
+  would kill legitimate slow big downloads.
+  **NO `.part` AT ALL is also a stall** (`STALL_STARTUP_ALLOWANCE_MS` 30 min +
+  `STALL_WINDOW_MS`, measured from the START of the invocation). The original
+  condition was `total > 0`, which assumed a wedged child always has bytes on disk
+  to freeze. It does not: the video dir is created empty before every attempt and
+  yt-dlp's first act is deleting a `.part` left by a killed predecessor, so a child
+  that never started writing read 0 growth forever and the watchdog — the ONLY
+  guard a download has, since the caller's exec timeout cannot fire while a wedged
+  child is alive — never fired. 2026-11-30: two such children froze the hub's two
+  yt-dlp tokens for 5.5 h while 1 231 harvest scrapes timed out behind them and the
+  round added 0 videos. The allowance is generous (30 min) because the same gate
+  serves the scrapes, whose own 120 s deadline proves a full start — hand-off,
+  pre-clean, format resolve, POT generation, first byte — completes in seconds at
+  the cap; killing a wrongly-condemned download still costs only one resume.
+  The clock starts at the invocation because a caller may legitimately queue at the
+  hub's gate (`platform/ytdlgate.sh`) for longer than the stall window.
   **A SECOND consecutive stall throws `stalledTwice: true` — and the BAN that
   follows is gated by a CIRCUIT BREAKER (`consecutiveStallBans`).** Two stalls
   inside ONE invocation prove the item won't transfer, but NOT that the item is
@@ -418,8 +440,13 @@
   `validateMp3File` accepts it and the success path really clears the breaker).
   CAUTION: `spawn('/bin/sh','-c',cmd)` must stay INSIDE `runOnce` — hoisting it
   makes the "retry" reuse a dead child (invocations=1) and the ban never fires.
-  Never reintroduce an unbounded download exec. Note the image's Node 20.20.2
-  is a stripped build WITHOUT `Promise.withResolvers` — use the plain
+  It spawns `detached: true` and kills `-child.pid` (the GROUP): in the hub every
+  yt-dlp runs behind the concurrency gate wrapper, which holds the slot token on an
+  fd the child inherits, so a single-child kill left the wrapper — and the token —
+  alive as an init orphan. T2 §12 (e)/(f)/(g) lock all three: never-writes IS a
+  stall, a slow start inside its allowance is NOT, and the stall kill reaps the
+  descendant. Never reintroduce an unbounded download exec. Note the image's Node
+  20.20.2 is a stripped build WITHOUT `Promise.withResolvers` — use the plain
   `new Promise(executor)` form there.
 - **Discovery calls are time-bounded; skip paths are logged**
   (2026-10-16): `safeExec(cmd, context, timeoutMs?)` kills hung yt-dlp
@@ -429,6 +456,18 @@
   instead of a silent `continue` — a "missed" video must always leave a log
   line. The post-metadata filter passes the resolved `duration` into
   `ignoreVideo()` (ignored rows were stored NULL duration — unauditable).
+  **A FAILED scrape is a loud event, never "nothing new"** (2026-11-30): `scrapeTab`'s
+  `catch` used to `return []` silently, so a channel whose upload listing timed out was
+  indistinguishable from a channel with no new uploads — 1 231 `scrapeTab` kills in one
+  log rotation (`grep -c "killed after 120s"` = 1 244, 673 distinct channels) and nothing
+  in the harvest's own output said discovery had degraded. It now increments
+  `harvestStatus.scrapeFailures` and logs `🚨 [Discovery] scrapeTab <tab> for <channel>
+  failed (<reason>) — this channel's new uploads were NOT scanned` (reason = the error
+  `code`, `timeout` when `killed`, else `exit N`; safeExec has already printed the command
+  and the child's stderr, so this line is the accounting, not the diagnosis). Every round
+  ends with `📊 [ts] Round: N/M channels, X videos seen, Y inserted in Zs` printed from
+  the releasing `finally` (so it prints on the error paths too) plus
+  `⚠️ K scrape(s) FAILED … discovery degraded, not empty` when the count is non-zero.
 
 - **`post_live` streams are NOT hard-blocked** (2026-10-29): the `VODFuture`
   gate only blocks `is_live`/`is_upcoming`. YouTube keeps ended streams
@@ -867,3 +906,34 @@ measured-concurrency section, which runs the OLD policy on the same clock model:
 requests, peak 48 outstanding, 20 attempts charged on one mark). T2 exit 0 / 232 assertions, T4 68,
 T6 49, T7 66, T1 PASS (700 queue, 379 marker-carrying grabby rows), production `ng build`
 clean (its own strict typecheck) → `main-6XSBBORF.js`, `APP_VERSION 1.18.0`.
+Last updated: 2026-11-30 (the owner's "drivepod hasn't been adding new content" report).
+The DB said content WAS arriving (~100 rows/day every day), but one round ran 17:50Z →
+22:43Z — **4 h 53 m** — and added 0 videos, while `drivepod-owner.err.log` filled with
+`ytdlgate: at the cap (2), waiting for a slot` (49 797 hits in the current 49 MB rotation,
+52 943 / 52 426 / 50 227 in the rotated ones: chronic, not incidental) and 1 244
+`killed after 120s`, of which **1 231 were `scrapeTab`** across 673 distinct channels — every
+scrape died at its own deadline while two download children sat wedged holding the hub's two
+yt-dlp tokens. Three defects stacked, all fixed here:
+**(1) a killed command could not release the token it was waiting behind.** `safeExec` used
+`promisify(exec)`, whose timeout SIGTERMs the DIRECT child only; in the hub every yt-dlp runs
+behind the hub's concurrency-gate wrapper, which holds its slot on an fd the child inherits,
+so the kill left the wrapper reparented to init and still queueing (and a wedged child holding
+its token forever). `runInOwnGroup` now spawns `detached: true` and kills `-pid` (the whole
+group), on both the exec deadline and the stall watchdog; a group kill closes the fd, which is
+what frees the token.
+**(2) the stall watchdog could not see the wedge.** Its condition was "no growth", and
+`total > 0` was required — but a child that never started writing (the download dir is created
+empty, and yt-dlp deletes a `.part` a killed predecessor left) read 0 growth forever and the
+watchdog, the only guard a download has, never fired. Fixed with the no-`.part` tier and its
+30 min startup allowance (see the STALL WATCHDOG section).
+**(3) a starved harvest looked empty, not broken** — silent `catch` + no round accounting, see
+the Discovery bullet. Overflow handling moved with the rewrite: past `maxBuffer` the bytes stop
+accumulating and the result is flagged, instead of the process being killed on an unbounded
+buffer (a yt-dlp listing can legitimately print more than the cap). T2 §22 drives
+`runInOwnGroup` directly (group reaping of a descendant, clean/non-zero exits, the bounded
+overflow on 20 kB and 161 kB of output); §12 (e)/(f)/(g) lock the no-`.part` stall, its
+allowance and the group kill. T2 exit 0 / **242 assertions**, `tsc` clean.
+Side fix: the Settings-tab cookie badge was lying in the hub (see the badge bullet).
+**The hub's own half of this incident** (the gate's queue: a waiter must die with its caller,
+`exit 143` on signal or on reparenting, and a bounded `YTDGATE_MAX_WAIT_SECS` ceiling → 124)
+lives in the hub repo, because that is where the gate lives.

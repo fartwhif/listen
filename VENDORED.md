@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `351c45bc580829fb743c00e13aa396ef69fe3856` (2026-11-23) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `fd127526662bc4899edc280a3b96e9e8f0aa8494` (2026-11-30) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `b1c27088e3e7ce91c2812a8d2d630bf79ab0c7de` (2026-11-18) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `a310334e6ddcdde49bba71bc30555b6903462958` (2026-11-18) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -40,7 +40,41 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ 351c45bc
+## `stack/drivepod/` — DrivePod @ fd12752666
+
+> **2026-11-30 re-vendor (351c45bc → fd12752666).** One upstream commit: the hub's
+> harvest starved itself for 5.5 h (`grep -c "at the cap"
+> /var/log/sup/drivepod-owner.err.log` = 49 797 in one 49 MB rotation, 1 244
+> `killed after 120s` of which 1 231 were `scrapeTab` across 673 channels, one round
+> 4 h 53 m with 0 inserted) because a killed command could not release the gate token
+> it was queued behind. `safeExec`/the stall watchdog now spawn `detached: true` and
+> kill `-pid`, so the group dies and the wrapper's inherited fd closes; the stall
+> watchdog also condemns a child that produced NO `.part` after a 30 min allowance
+> measured per invocation; failed scrapes are counted and logged, and every round ends
+> with a `📊 Round:` line. Side fix: `/api/config`'s `hasCookies` now also credits the
+> file `effectiveCookiesFile()` resolves to — the hub's jar is the vault's export
+> (`COOKIES_FILE`), not the `cookies` Config row, so the Settings tab had been saying
+> "No cookies loaded" while every scrape ran signed.
+> **`git merge-file` produced `server.ts` CLEAN — 0 conflicts** (upstream touched
+> `safeExec`, `runInOwnGroup`, the watchdog body, the scrape catch, the round `finally`
+> and the `/api/config` badge; the hub patches — `URL_PREFIX`/`MEDIA_PREFIX`,
+> `COOKIES_EXTERNALLY_OWNED`, `writeTempCookiesFile`'s early return,
+> `DRIVEPOD_YTDLP`, the header strip — are elsewhere). The upstream commit even
+> re-applied the badge line by itself, because the vendored copy carried upstream's
+> text verbatim there (no hub patch on that line). Patch set **unchanged in content**:
+> vendored-vs-pin sorted non-blank added/removed line-SETS are identical at both pins
+> (118 hub lines md5 `dab04ce5…` added over 13 upstream lines md5 `bde575bf…` removed,
+> at DEFAULT context on either side, 11 hunks either way — only offsets move).
+> `AGENTS.md` (`97a9171d…`) and `tests/pure-logic.test.mjs` (`20141508…`) are
+> byte-copies of the pin; the merged `server.ts` is `3a223606…`. **The pin needs an
+> image rebuild**: `COPY stack/drivepod/backend/ ./` bakes `server.ts`. No frontend
+> file changed in the range, so the SPA the `frontend-builder` stage compiles is the
+> same tree the 11-23 pin built; the vendored `AGENTS.md`/`tests/` do not reach the
+> image.
+> The hub's own half of the incident — the gate queue (`platform/ytdlgate.sh`:
+> `exit 143` on signal or on reparenting, `YTDGATE_MAX_WAIT_SECS` 1800 s ceiling →
+> exit 124) — is a hub-side change, not a vendored one, and is tested by
+> `platform/tests/test_ytdl_gate.py`.
 
 > **2026-11-23 re-vendor (ca9a6f7 → 351c45bc).** One upstream commit, the three
 > latches a connection that answers NOTHING leaves behind — dead Wi-Fi
