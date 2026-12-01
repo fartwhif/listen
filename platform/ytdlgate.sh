@@ -33,12 +33,16 @@
 # answers loudly instead of hanging.
 #
 # MAX_CONCURRENT_YTDLP comes from the environment (per-program, so the pool
-# process and the downloaders can be capped differently). Default 2.
+# process and the downloaders can be capped differently). Default 4 — gen-conf's
+# default and .env.example's shipped value must say the SAME number, which
+# platform/tests/test_ytdl_gate.py enforces. 2 was too small for the hub in
+# practice: DrivePod alone puts 4 tab scrapes in flight per round (2 channels ×
+# videos+streams), so the queue, not the link, was the steady-state cost.
 set -u
 
 SLOTS=${YTDGATE_SLOTS_DIR:-/run/ytdl-slots}
-LIMIT=${MAX_CONCURRENT_YTDLP:-2}
-[ "$LIMIT" -ge 1 ] 2>/dev/null || LIMIT=2
+LIMIT=${MAX_CONCURRENT_YTDLP:-4}
+[ "$LIMIT" -ge 1 ] 2>/dev/null || LIMIT=4
 
 # Longest a caller queues for a token before giving up (exit 124, the conventional
 # timeout status). A queue is not a hang: with a healthy pool the wait is seconds,

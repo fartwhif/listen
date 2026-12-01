@@ -307,9 +307,13 @@ source).
   "tidier" `../DrivePod:/srv/legacy/drivepod:ro` costs a full copy of the media,
   silently, because migrate.py falls back to copying rather than failing.
   Verify any new mount shape with `stat -c %h` on an imported file.
-- **One yt-dlp bucket for the box** (`MAX_CONCURRENT_YTDLP`): the harvesters and
-  the tuner go through `platform/ytdlgated`, which queues on a file lock,
-  because they all hammer the same Google session.
+- **One yt-dlp bucket for the box** (`MAX_CONCURRENT_YTDLP`, default 4): the harvesters
+  and the tuner go through `platform/ytdlgated`, which queues on a file lock,
+  because they all hammer the same Google session. 4, not 2: DrivePod alone puts 4
+  tab scrapes in flight per round (2 channels × videos+streams tabs), so at 2 the
+  queue — not the link — was the steady-state cost (`at the cap` filled whole log
+  rotations). The number must match in three places: the gate's own fallback,
+  gen-conf's default and `.env.example` (`test_ytdl_gate.py` enforces it).
 - **Published ports are the contract.** `8090` and `8091` stay unauthenticated
   on purpose (that is what a broadcast stream is) and `frogrock.example.com` must
   keep pointing at `8090` or the Shoutcast listing and DNAS registration break.

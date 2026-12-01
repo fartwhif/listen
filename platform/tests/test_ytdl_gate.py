@@ -28,6 +28,7 @@ slot-lock question is asked the way the gate asks it (`flock -n`).
 """
 import os
 import signal
+import re
 import subprocess
 import time
 
@@ -35,6 +36,7 @@ import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLATFORM = os.path.dirname(HERE)
+REPO = os.path.dirname(PLATFORM)
 GATE = os.path.join(PLATFORM, "ytdlgate.sh")
 
 assert os.path.exists(GATE), f"gate script missing at {GATE}"
@@ -267,6 +269,54 @@ def test_default_ceiling_is_generous_but_real(tmp_path):
     finally:
         if holder.poll() is None:
             os.killpg(os.getpgid(holder.pid), signal.SIGKILL)
+
+
+def test_the_shipped_cap_default_is_one_number_everywhere(tmp_path):
+    """`MAX_CONCURRENT_YTDLP` has THREE shipped defaults — `ytdlgate.sh`'s own
+    fallback, gen-conf's `os.environ.get(..., "4")` (once for the tenants, once for
+    the pool) and `.env.example`'s value — and they must say the SAME number. A
+    drifted default is invisible until the bucket has two sizes: gen-conf's value is
+    what every supervised program gets, the script's fallback only what a hand-run
+    gate gets, and `.env.example` only what a box that never set the cap gets.
+
+    The shipped number is 4, not 2: DrivePod alone puts 4 tab scrapes in flight per
+    harvest round (`MAX_CONCURRENT_CHANNELS = 2` channels x the videos+streams tabs),
+    so at 2 the queue and not the link was the steady-state cost — `at the cap` filled
+    whole log rotations (49 797 lines in one 49 MB rotation on 2026-11-30).
+    """
+    gate_src = open(GATE).read()
+    assert '${MAX_CONCURRENT_YTDLP:-4}' in gate_src, "the gate fallback moved"
+    assert '|| LIMIT=4' in gate_src, "the garbage-value fallback drifted from the default"
+
+    gen_src = open(os.path.join(PLATFORM, "gen-conf.py")).read()
+    defaults = re.findall(
+        r'"MAX_CONCURRENT_YTDLP": os\.environ\.get\("MAX_CONCURRENT_YTDLP", "(\d+)"\)', gen_src)
+    assert len(defaults) == 2, f"gen-conf emits the cap {len(defaults)}x (tenants AND pool)"
+    assert set(defaults) == {"4"}, f"gen-conf cap defaults {defaults} — every caller needs ONE bucket"
+
+    example = os.path.join(REPO, ".env.example")
+    if os.path.exists(example):  # not COPYed into the image: host/checkout run only
+        assert re.search(r"^MAX_CONCURRENT_YTDLP=4$", open(example).read(), re.M), \
+            ".env.example's cap differs from the code defaults"
+
+    # And the default must be REAL: unset the cap and the gate has to build 4
+    # tokens, run 4 holders and queue a 5th. Text assertions alone would also pass
+    # on a script that parsed its own number wrong.
+    env = dict(os.environ)
+    env.pop("MAX_CONCURRENT_YTDLP", None)
+    env["YTDGATE_SLOTS_DIR"] = str(tmp_path / "slots")
+    holders = [gated(env, "sleep", "120") for _ in range(4)]
+    fifth = None
+    try:
+        assert wait_for(lambda: all(p.poll() is None for p in holders), 15), \
+            "a holder exited at the default cap — 4 tokens were not really available"
+        fifth = gated(env, "sleep", "1")
+        time.sleep(1.0)
+        assert fifth.poll() is None, "the 5th caller ran with 4 default tokens busy"
+    finally:
+        for p in holders + ([fifth] if fifth else []):
+            if p.poll() is None:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
 
 
 def test_gate_without_slots_dir_still_runs_the_command(tmp_path):

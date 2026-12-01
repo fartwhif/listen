@@ -271,7 +271,7 @@ def tenant_vals(slug: str, spec: dict) -> dict:
         # `yt-dlp`, i.e. today's ungated behaviour.
         "DRIVEPOD_YTDLP": GATED_YTDLP,
         "GRABBY_YTDLP": GATED_YTDLP,
-        "MAX_CONCURRENT_YTDLP": os.environ.get("MAX_CONCURRENT_YTDLP", "2"),
+        "MAX_CONCURRENT_YTDLP": os.environ.get("MAX_CONCURRENT_YTDLP", "4"),
         "YTDGATE_SLOTS_DIR": SLOTS_DIR,
         "PORT": str(p["drivepod"]),
         "HOST": "127.0.0.1",
@@ -377,8 +377,10 @@ def pool_env(reg: dict) -> str:
         # be taken as a single program name and fail exec.
         "TUNESTER_YTDLP": GATED_YTDLP,
         # The cap is the shared bucket's, so every caller in the box must agree
-        # on it: the same value goes to the tenants (tenant_env) and here.
-        "MAX_CONCURRENT_YTDLP": os.environ.get("MAX_CONCURRENT_YTDLP", "2"),
+        # on it: the same value goes to the tenants (tenant_env) and here. The
+        # DEFAULT here, `ytdlgate.sh`'s own fallback and `.env.example` must all
+        # say the same number (test_ytdl_gate.py locks the three together).
+        "MAX_CONCURRENT_YTDLP": os.environ.get("MAX_CONCURRENT_YTDLP", "4"),
         "YTDGATE_SLOTS_DIR": SLOTS_DIR,
         # Published on :8102 for tunester.<domain>, so non-loopback.
         "TUNESTER_WEB_HOST": "0.0.0.0",
