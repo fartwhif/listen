@@ -49,6 +49,15 @@ def init_db():
         conn.execute("ALTER TABLE jobs ADD COLUMN artist TEXT")
     except sqlite3.OperationalError:
         pass  # column already exists
+    # Migration: what kind of work a job is. 'download' harvests a NEW track;
+    # 'reset' re-fetches the ORIGINAL YouTube audio over an existing track's
+    # file (the "back to source" button). Every row that predates this column
+    # is a plain download, which is what the UPDATE below records.
+    try:
+        conn.execute("ALTER TABLE jobs ADD COLUMN kind TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    conn.execute("UPDATE jobs SET kind = 'download' WHERE kind IS NULL")
     conn.commit()
     conn.close()
     # Ensure catalog file exists
@@ -97,14 +106,20 @@ def is_video_queued(video_id: str) -> bool:
     return row is not None
 
 
-def enqueue_job(query: str, video_id: str, title: str, url: str, artist: str | None = None) -> int:
-    # Skip if already downloaded or already queued
-    if is_video_exists(video_id) or is_video_queued(video_id):
+def enqueue_job(query: str, video_id: str, title: str, url: str,
+                artist: str | None = None, kind: str = "download",
+                force: bool = False) -> int:
+    # Skip if already downloaded or already queued. `force` drops ONLY the
+    # "already downloaded" half: a reset job's whole purpose is to re-fetch a
+    # video that is already in the library. The queued check stays, so pressing
+    # reset twice cannot queue the same track twice.
+    if (not force and is_video_exists(video_id)) or is_video_queued(video_id):
         return 0
     conn = get_conn()
     cur = conn.execute(
-        "INSERT INTO jobs (query, video_id, title, artist, url, status) VALUES (?, ?, ?, ?, ?, 'queued')",
-        (query, video_id, title, artist, url),
+        "INSERT INTO jobs (query, video_id, title, artist, url, status, kind) "
+        "VALUES (?, ?, ?, ?, ?, 'queued', ?)",
+        (query, video_id, title, artist, url, kind),
     )
     conn.commit()
     jid = cur.lastrowid
@@ -132,29 +147,28 @@ def update_job(jid: int, **kwargs):
     conn.close()
 
 
-def list_jobs(status: str | None = None, limit: int = 0) -> list[dict]:
+def list_jobs(status: str | None = None, limit: int = 0,
+              kind: str | None = None) -> list[dict]:
     conn = get_conn()
+    # `kind` narrows to one kind of work ('download' harvests a new track,
+    # 'reset' puts the original YouTube audio back), so the reset panel can
+    # read its own rows out of the same table the harvest queue uses.
+    where: list[str] = []
+    params: list = []
     if status:
-        if limit > 0:
-            rows = conn.execute(
-                "SELECT * FROM jobs WHERE status = ? ORDER BY id DESC LIMIT ?",
-                (status, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM jobs WHERE status = ? ORDER BY id DESC",
-                (status,),
-            ).fetchall()
-    else:
-        if limit > 0:
-            rows = conn.execute(
-                "SELECT * FROM jobs ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM jobs ORDER BY id DESC"
-            ).fetchall()
+        where.append("status = ?")
+        params.append(status)
+    if kind:
+        where.append("kind = ?")
+        params.append(kind)
+    sql = "SELECT * FROM jobs"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC"
+    if limit > 0:
+        sql += " LIMIT ?"
+        params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 

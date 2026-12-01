@@ -179,16 +179,23 @@ async function refreshJobs() {
       jobList.innerHTML = '<div class="empty-msg">Queue is empty</div>';
       return;
     }
-
     jobList.innerHTML = jobs.map(j => {
       const displayTitle = j.title || j.video_id || '(no title)';
       const artistLine = j.artist ? `<div class="job-artist">${esc(j.artist)}</div>` : '';
+      // A 'reset' job replaces an EXISTING track's audio with its original
+      // YouTube upload. Unlabelled it reads exactly like a fresh download, and
+      // a failed one needs its OWN retry: "Search Again" would re-run a
+      // search, not put the source audio back.
+      const isReset = j.kind === 'reset';
+      const kindLine = isReset
+        ? '<div class="job-artist">back to YouTube audio</div>' : '';
       return `
       <div class="job-card">
         <span class="status status-${j.status}">${j.status}</span>
         <div class="job-info">
           <div class="job-title">${esc(displayTitle)}</div>
           ${artistLine}
+          ${kindLine}
           ${j.error ? `<div class="job-error">${esc(j.error.substring(0, 120))}</div>` : ''}
           ${j.output_file ? `<div class="job-error" style="color:#44d46b">Done: ${esc(j.video_id)}</div>` : ''}
         </div>
@@ -197,12 +204,16 @@ async function refreshJobs() {
             data-video-id="${escAttr(j.video_id)}"
             data-title="${escAttr(j.title)}">Play</button>
         ` : ''}
-        ${j.status === 'failed' && j.query ? `
+        ${j.status === 'failed' && isReset ? `
+          <button class="btn btn-secondary btn-reset-retry"
+            data-video-id="${escAttr(j.video_id)}">Retry reset</button>
+        ` : ''}
+        ${j.status === 'failed' && !isReset && j.query ? `
           <button class="btn btn-secondary btn-retry-search"
             data-jid="${j.id}"
             data-query="${escAttr(j.query)}">Search Again</button>
         ` : ''}
-        ${j.status === 'failed' && j.title ? `
+        ${j.status === 'failed' && !isReset && j.title ? `
           <button class="btn btn-secondary btn-retry-title"
             data-jid="${j.id}"
             data-query="${escAttr(j.artist ? j.artist + ' ' + j.title : j.title)}">Search by Title</button>
@@ -288,13 +299,34 @@ const POLL_DOWN = 30000;  // GrabbyTube itself is not answering
 const tunesterBtn = document.getElementById('tunester-btn');
 const tunesterStatus = document.getElementById('tunester-status');
 const clearQueueBtn = document.getElementById('clear-queue-btn');
+const resetSourceBtn = document.getElementById('reset-source-btn');
+const clearTunedSelectedBtn = document.getElementById('clear-tuned-selected-btn');
 
-function updateTunesterBtn() {
-  if (!tunesterBtn) return;
-  tunesterBtn.disabled = !selectedTracks.size || tunesterActive;
-  tunesterBtn.textContent = selectedTracks.size
-    ? 'Run via tunester (' + selectedTracks.size + ')'
-    : 'Run via tunester';
+// The one hook every selection change calls. Each library action that works on
+// the checked cards is gated by the selection and carries its count in its own
+// label, so a press can never act on nothing and the operator always sees how
+// many tracks a click will touch. The tunester button stays locked while a
+// batch is live: a run in flight is what the retune queue is for.
+function updateSelectionBtns() {
+  const n = selectedTracks.size;
+  if (tunesterBtn) {
+    tunesterBtn.disabled = !n || tunesterActive;
+    tunesterBtn.textContent = n
+      ? `Run via tunester (${n})` : 'Run via tunester';
+  }
+  if (clearTunedSelectedBtn) {
+    clearTunedSelectedBtn.disabled = !n || tunesterActive;
+    clearTunedSelectedBtn.textContent = n
+      ? `Clear Tuned (${n})` : 'Clear Tuned (selected)';
+  }
+  if (resetSourceBtn) {
+    // Deliberately NOT gated on tunesterActive: a reset is its own job kind in
+    // the worker's own queue, and wanting the YouTube audio back for one track
+    // is exactly what someone mid-retune may want.
+    resetSourceBtn.disabled = !n;
+    resetSourceBtn.textContent = n
+      ? `Back to YouTube audio (${n})` : 'Back to YouTube audio';
+  }
 }
 
 // The clear button mirrors the list it empties: enabled only while the
@@ -337,7 +369,7 @@ document.addEventListener('change', (e) => {
   const vid = e.target.dataset.videoId;
   if (e.target.checked) selectedTracks.add(vid);
   else selectedTracks.delete(vid);
-  updateTunesterBtn();
+  updateSelectionBtns();
 });
 
 // Replace the current selection with every track card (optionally filtered)
@@ -349,7 +381,7 @@ function selectTracks(match) {
     b.checked = on;
     if (on) selectedTracks.add(b.dataset.videoId);
   });
-  updateTunesterBtn();
+  updateSelectionBtns();
 }
 
 const selectAllBtn = document.getElementById('select-all-btn');
@@ -358,9 +390,32 @@ if (selectAllBtn) selectAllBtn.addEventListener('click', () => selectTracks());
 if (selectUntunedBtn)
   selectUntunedBtn.addEventListener('click', () => selectTracks(b => !b.dataset.tuned));
 
-// Strip the tuned flag from every track (catalog + per-item JSONs + index).
-// The MP3s keep whatever tunester delivered; only the bookkeeping is reset,
-// so every track becomes a tunester candidate again.
+// Strip the tuned flag - from the checked tracks, or from the whole library.
+// Only the bookkeeping goes: the MP3s keep whatever tunester delivered, so a
+// cleared track becomes a "Select UnTuned" candidate again. The scoped press is
+// what keeps a handful of mis-flagged tracks from wiping the flag every other
+// track earned.
+async function clearTunedFlags(btn, ids, label) {
+  btn.disabled = true;
+  btn.textContent = 'Clearing...';
+  try {
+    const res = await api('/tracks/clear-tuned', {
+      method: 'POST',
+      body: JSON.stringify(ids ? { video_ids: ids } : null),
+    });
+    await refreshTracks();
+    btn.textContent = (res && res.cleared)
+      ? `Cleared ${res.cleared}` : label;
+  } catch (err) {
+    alert('Clear tuned failed: ' + err.message);
+    btn.textContent = label;
+  }
+  // restore the button's own static text; the selection hook decides whether it
+  // is clickable, and refreshTracks() kept the checks, so the scoped button has
+  // to come back enabled carrying the same count.
+  setTimeout(() => { btn.textContent = label; updateSelectionBtns(); }, 3000);
+}
+
 const clearTunedBtn = document.getElementById('clear-tuned-btn');
 if (clearTunedBtn) {
   clearTunedBtn.addEventListener('click', async () => {
@@ -368,21 +423,18 @@ if (clearTunedBtn) {
       'The audio files are not touched - tunester deliveries stay in place. ' +
       'Every track just becomes eligible for "Select UnTuned" again.';
     if (!confirm(msg)) return;
-    clearTunedBtn.disabled = true;
-    clearTunedBtn.textContent = 'Clearing...';
-    try {
-      const res = await api('/tracks/clear-tuned', { method: 'POST' });
-      await refreshTracks();
-      updateTunesterBtn();
-      clearTunedBtn.textContent = (res && res.cleared)
-        ? 'Cleared ' + res.cleared : 'Clear Tuned';
-      setTimeout(() => { clearTunedBtn.textContent = 'Clear Tuned'; }, 3000);
-    } catch (err) {
-      alert('Clear tuned failed: ' + err.message);
-      clearTunedBtn.textContent = 'Clear Tuned';
-    } finally {
-      clearTunedBtn.disabled = false;
-    }
+    await clearTunedFlags(clearTunedBtn, null, 'Clear Tuned (all)');
+  });
+}
+if (clearTunedSelectedBtn) {
+  clearTunedSelectedBtn.addEventListener('click', async () => {
+    const ids = [...selectedTracks];
+    if (!ids.length) return;
+    if (!confirm(`Remove the tuned flag from the ${ids.length} selected track(s)?\n\n` +
+      'The audio files are not touched - tunester deliveries stay in place. ' +
+      'Every cleared track just becomes eligible for "Select UnTuned" again.'))
+      return;
+    await clearTunedFlags(clearTunedSelectedBtn, ids, `Clear Tuned (${ids.length})`);
   });
 }
 
@@ -408,7 +460,7 @@ if (clearQueueBtn) {
       const res = await api('/tracks/tunester/clear', { method: 'POST' });
       tunesterActive = false;
       renderTunesterStatus((res && res.tracks) || []);
-      updateTunesterBtn();
+      updateSelectionBtns();
       if (res && res.cancelled_run) refreshTracks();  // partial results landed
     } catch (err) {
       alert('Clear queue failed: ' + err.message);
@@ -432,7 +484,7 @@ if (tunesterBtn) {
       'Each track is re-fetched as a verified uncensored studio MP3 ' +
       'and its artist/title are fixed up. This can take a while per track.')) return;
     tunesterActive = true;
-    updateTunesterBtn();
+    updateSelectionBtns();
     renderTunesterStatus(ids.map(id => ({ video_id: id, name: id, status: 'queued', message: 'queued' })));
     try {
       await api('/tracks/tunester', { method: 'POST', body: JSON.stringify({ video_ids: ids }) });
@@ -450,8 +502,48 @@ if (tunesterBtn) {
           if (st.active) { tunesterActive = true; pollTunesterStatus(); }
         })
         .catch(e => { console.error('Tunester status load failed:', e); renderTunesterStatus([]); });
-      updateTunesterBtn();
+      updateSelectionBtns();
     }
+  });
+}
+
+// Put the checked tracks' ORIGINAL YouTube audio back. The inverse of a
+// tunester run: where the tuner replaced the file with a verified studio rip,
+// this re-fetches the upload the track was built from. Each pick becomes a job
+// of kind 'reset' in the worker's own queue, so the Jobs panel (which already
+// refreshes on its own 5 s tick) shows its progress and a failure costs nothing
+// - a reset stages beside the track's file and only takes its name once probed.
+async function resetTracksToSource(ids) {
+  if (!ids.length) return;
+  try {
+    const res = await api('/tracks/reset-source', {
+      method: 'POST',
+      body: JSON.stringify({ video_ids: ids }),
+    });
+    const skipped = (res && res.skipped) || [];
+    alert(`Reset queued for ${res.queued} track(s); watch the Jobs panel.` +
+      (skipped.length
+        ? `\n${skipped.length} could not be queued (unknown, or already resetting).`
+        : ''));
+    refreshJobs();
+    refreshStats();
+  } catch (err) {
+    alert('Reset to source failed: ' + err.message);
+  }
+}
+
+if (resetSourceBtn) {
+  resetSourceBtn.addEventListener('click', async () => {
+    const ids = [...selectedTracks];
+    if (!ids.length) return;
+    if (!confirm(`Replace the ${ids.length} selected track(s) with their original ` +
+      'YouTube audio?\n\n' +
+      'This is the INVERSE of a tunester run: the verified studio MP3 is ' +
+      'replaced by the YouTube upload the track was first built from ' +
+      '(kept master if one is stored, otherwise a fresh download). ' +
+      'The job appears in the Jobs panel and nothing is lost if it fails.'))
+      return;
+    await resetTracksToSource(ids);
   });
 }
 
@@ -474,12 +566,12 @@ function pollTunesterStatus() {
       // or a process restart that resumed the saved queue) becomes this tab's
       // active batch here: the button locks, the panel moves, no reload needed.
       tunesterActive = true;
-      updateTunesterBtn();
+      updateSelectionBtns();
       return;
     }
     if (tunesterActive) {
       tunesterActive = false;
-      updateTunesterBtn();
+      updateSelectionBtns();
       refreshTracks();  // titles/authors may have changed
     }
   }).catch(err => {
@@ -575,6 +667,16 @@ document.addEventListener('click', async (e) => {
   if (playBtn) {
     e.preventDefault();
     playTrack(playBtn.dataset.videoId, playBtn.dataset.title);
+    return;
+  }
+
+  // Retry reset button (failed 'reset' jobs) - re-queues the same track.
+  // The search retries above are the wrong verb here: a failed reset is not a
+  // failed search, the audio just would not come back down.
+  const resetRetryBtn = e.target.closest('.btn-reset-retry');
+  if (resetRetryBtn) {
+    e.preventDefault();
+    await resetTracksToSource([resetRetryBtn.dataset.videoId]);
     return;
   }
 

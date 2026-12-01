@@ -64,6 +64,7 @@ PROTECTED_DELETE_PATHS = (
 PROTECTED_POST_PATHS = (
     "/tracks/batch-delete",
     "/tracks/clear-tuned",       # library-wide tuned-flag reset
+    "/tracks/reset-source",      # replaces library audio with re-fetched source
     "/tracks/tunester/clear",    # cancels a running tunester batch
 )
 # POST /tracks/{video_id}/meta rewrites that track's MP3 tags, item JSON and

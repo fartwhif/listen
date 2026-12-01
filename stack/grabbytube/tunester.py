@@ -26,7 +26,9 @@ import aiohttp
 
 from config import settings
 from db import get_config, load_catalog, save_catalog, set_config, update_track
-from processor import _get_audio_metadata, update_index_file
+from processor import (
+    _get_audio_metadata, invalidate_transcode_sidecar, update_index_file,
+)
 
 logger = logging.getLogger("grabbytube.tunester")
 
@@ -408,29 +410,8 @@ async def _replace_file(session: aiohttp.ClientSession, base: str, jid: str,
                         tmp.unlink()
                     except OSError as e:
                         logger.warning(f"could not remove {tmp}: {e}")
-    _invalidate_transcode_sidecar(vid)
+    invalidate_transcode_sidecar(vid)
     logger.info(f"replaced {mp3_path} with tunester delivery")
-
-
-def _invalidate_transcode_sidecar(vid: str) -> None:
-    """Remove a stale FrogRock transcode sidecar for this track's MP3.
-
-    FrogRock caches a transcode of each non-target original as
-    ``<vid>.mp3.tr64k.mp3`` alongside the source. When tunester replaces the
-    source, that derivative was built from the *old* audio and is no longer
-    a valid cache of the new one — delete it so the next play rebuilds a
-    fresh transcode from the current source. Best-effort: a missing sidecar
-    (nothing ever transcoded) is not an error.
-    """
-    sidecar = settings.output_path / vid / f"{vid}.mp3.tr64k.mp3"
-    if not sidecar.exists():
-        return
-    try:
-        sidecar.unlink()
-    except OSError as e:
-        logger.warning(f"could not remove transcode sidecar {sidecar}: {e}")
-        return
-    logger.info(f"invalidated transcode sidecar {sidecar}")
 
 
 def apply_fixup(vid: str, track: dict, artist: str, title: str,
@@ -470,26 +451,36 @@ def mark_tuned(vid: str) -> None:
     logger.info(f"marked {vid} as tuned (audio replaced via tunester)")
 
 
-def clear_tuned_all() -> dict:
-    """Strip the tuned flag from every track: catalog, per-item JSONs, index.
+def clear_tuned(video_ids: list[str] | None = None) -> dict:
+    """Strip the tuned flag from selected tracks - or from all of them.
 
     Only the bookkeeping goes - the MP3s keep whatever tunester delivered, so
-    every track becomes a tunester candidate again (its badge disappears and
-    "Select UnTuned" starts matching it).
+    every cleared track becomes a tunester candidate again (its badge
+    disappears and "Select UnTuned" starts matching it). With `video_ids` the
+    sweep is limited to exactly those tracks - catalog field, per-item JSONs
+    and the rebuilt index - so clearing a handful of mis-flagged tracks no
+    longer wipes the flag the rest of the library earned.
     """
     if _run_active():
         raise RuntimeError("a tunester run is already in progress")
 
+    selected = None if video_ids is None else {v for v in video_ids if v}
+
     catalog = load_catalog()
-    cleared = sum(1 for t in catalog if t.get("tuned"))
+    cleared = 0
     for t in catalog:
-        if "tuned" in t:
+        if t.get("tuned") and (selected is None or t.get("videoId") in selected):
             t["tuned"] = False
+            cleared += 1
     save_catalog(catalog)
 
     files = 0
     for subdir in sorted(settings.output_path.iterdir()):
         if not subdir.is_dir():
+            continue
+        # The JSON sweep must obey the same filter as the catalog sweep, or a
+        # selection would still rewrite every other track's flag on disk.
+        if selected is not None and subdir.name not in selected:
             continue
         meta_file = subdir / f"{subdir.name}.json"
         if not meta_file.exists():

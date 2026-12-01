@@ -287,6 +287,16 @@ class TunesterRunRequest(BaseModel):
     video_ids: list[str]
 
 
+class ResetSourceRequest(BaseModel):
+    video_ids: list[str]
+
+
+class ClearTunedRequest(BaseModel):
+    # Null (what a library-wide press sends) = clear every track, exactly what
+    # this endpoint always did. A list = clear exactly those tracks.
+    video_ids: list[str] | None = None
+
+
 class BatchDeleteRequest(BaseModel):
     video_ids: list[str]
 
@@ -622,17 +632,67 @@ async def clear_tunester_queue():
 
 
 @router.post("/tracks/clear-tuned")
-async def clear_tuned_flags():
-    """Strip the tuned flag from every track in the library.
+async def clear_tuned_flags(req: ClearTunedRequest | None = None):
+    """Strip the tuned flag from selected tracks - or from every track.
 
     Clears the catalog field, the per-item metadata JSONs and the rebuilt
-    DrivePod index; the MP3s themselves are untouched, so every track is a
-    tunester candidate again.
+    DrivePod index; the MP3s themselves are untouched, so every cleared track
+    is a tunester candidate again. A null `video_ids` (no body, `{}`, or an
+    explicit null) keeps the library-wide reset this endpoint has always been.
     """
     try:
-        return tunester.clear_tuned_all()
+        return tunester.clear_tuned(req.video_ids if req else None)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
+
+
+@router.post("/tracks/reset-source")
+async def reset_tracks_to_source(req: ResetSourceRequest):
+    """Queue a re-fetch of each selected track's ORIGINAL YouTube audio.
+
+    The inverse of a tunester run: where the tuner replaced the file with a
+    verified studio rip, this puts back the YouTube upload the track was built
+    from - from the kept ``<vid>.mp3.bak`` master when the library has one,
+    otherwise a fresh download of the same video id. tuned goes false and the
+    item's name/duration follow whatever the source audio carries. Progress
+    shows in the jobs queue; a reset that fails leaves the tuned file exactly
+    where it was.
+    """
+    catalog = {t["videoId"]: t for t in load_catalog() if t.get("videoId")}
+    queued: list[str] = []
+    skipped: list[str] = []
+    for vid in dict.fromkeys(req.video_ids):
+        track = catalog.get(vid)
+        if track is None:
+            skipped.append(vid)          # not in this library
+            continue
+        jid = enqueue_job(
+            query=" - ".join(x for x in (track.get("author"), track.get("title")) if x),
+            video_id=vid,
+            title=track.get("title", "") or vid,
+            url=f"https://www.youtube.com/watch?v={vid}",
+            artist=track.get("author") or None,
+            kind="reset",
+            force=True,                  # it IS already downloaded - that's the point
+        )
+        if jid:
+            queued.append(vid)
+        else:
+            skipped.append(vid)          # 0 = already queued
+    if not queued:
+        raise HTTPException(400, "no tracks to reset (none known, or all queued)")
+    return {"queued": len(queued), "video_ids": queued, "skipped": skipped}
+
+
+@router.get("/tracks/reset-source")
+async def reset_source_status(limit: int = 50):
+    """Recent 'back to source' jobs, newest first (the panel's own list).
+
+    Reading the jobs table instead of a module dict is what makes this list
+    survive a restart: a queued reset is still owed work and the worker picks
+    it up, and a finished one is still here to read.
+    """
+    return list_jobs(kind="reset", limit=max(0, min(limit, 200)))
 
 
 # --- Serve audio files ---

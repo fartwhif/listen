@@ -17,7 +17,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
 | `stack/drivepod/` | `fartwhif/DrivePod` | `76899743f325c571cad3f8810fffb683105109f4` (2026-11-30) | 2 |
-| `stack/grabbytube/` | `fartwhif/GrabbyTube` | `b1c27088e3e7ce91c2812a8d2d630bf79ab0c7de` (2026-11-18) | 8 |
+| `stack/grabbytube/` | `fartwhif/GrabbyTube` | `9df8376a179e706447d68bdc7f866624285c57e0` (2026-11-30) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `a310334e6ddcdde49bba71bc30555b6903462958` (2026-11-18) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
 | `stack/vault/` | `fartwhif/ytcookies` | `5583968434b77e0ef1e22768a7dd66891fa1ae29` (2026-11-24) | 1 |
@@ -526,7 +526,65 @@ tunester, never the stream) and the front partition's bare aliases forward
 still uses `video.thumbnailPath` exactly as index.json carries it — prefixed by
 the backend, so nothing here needed a change.
 
-## `stack/grabbytube/` — GrabbyTube @ b1c2708
+## `stack/grabbytube/` — GrabbyTube @ 9df8376
+
+> **2026-11-30 re-vendor (b1c2708 → 9df8376).** One upstream commit — *"tracks:
+> put a tuned track's original YouTube audio back"* — the feature the library
+> never had: a tuned track could only move forward (tunester replaces the MP3
+> with a verified studio rip and nothing undid it; clearing the tuned flag fixed
+> the bookkeeping while the studio file stayed). Three pieces upstream: a job
+> `kind` (`enqueue_job(kind=, force=)`, `force` drops ONLY the
+> "already downloaded" skip and keeps the queued check), `process_reset_job`
+> (restore from `<vid>.mp3.bak` when `convert_library.py` kept a master, else
+> re-download the same id; the new audio stages as `<vid>.reset.mp3` and takes
+> the track's name via `os.replace` only after it PROBES playable, so a reset
+> that dies halfway leaves the tuned delivery byte-identical, and the scratch is
+> namespaced so a folder's own files can never be mistaken for download
+> products; the sidecar JSON is MERGED, because its `createdAt` is the ownership
+> marker DrivePod reads), and the routes — `POST /tracks/reset-source` (now in
+> `PROTECTED_POST_PATHS`), `GET /tracks/reset-source` reading its rows back
+> through the `list_jobs` kind filter, and `POST /tracks/clear-tuned` taking an
+> optional `video_ids` so a selection clears its own flags instead of the whole
+> library. The engine that turns a YouTube upload into a library MP3 moved out of
+> `process_job` into `fetch_source_audio(...)` so harvest and reset share ONE
+> implementation.
+>
+> Install: upstream's range touches exactly the 7 hub-patched files
+> (`api/routes.py db.py main.py processor.py static/index.html static/js/app.js
+> tunester.py`), merged with `git merge-file` against the vendored copies.
+> Patch set **unchanged in content** — vendored-vs-pin added/removed CONTENT
+> line-SETS (blank lines dropped, trimmed, sorted, unique) identical at both
+> pins: `routes.py` 30 add / 2 rm, `db.py` 29 / 4, `main.py` 22 / 0,
+> `static/js/app.js` 11 / 1, `tunester.py` 31 / 4, and `static/index.html`
+> 7 / 2 differing ONLY in the one line upstream itself moved at both ends of
+> the pair (the `?v=` cache-bust, 26 → 27, on the hub's relative-ref line).
+> The eighth patched file, `config.py`, is byte-identical between the pins, so
+> the vendored copy (the hub's `db_path`/`catalog_path`/`ytdlp`/`bgutil_url`/
+> `cookies_file` knobs) was left untouched.
+>
+> **Metric caveat worth keeping:** a byte-exact (indentation-sensitive)
+> line-set comparison reports `processor.py` drifting 79→78 add / 27→25 rm. The
+> three drifting lines are upstream's OWN text, not hub patches lost in the
+> merge — `import shutil` moved from a vendored-only position to the top of the
+> file (upstream added it there for its new engine), and `# Build yt-dlp download
+> command` plus one `finally:` moved into `fetch_source_audio`, i.e. the hub's
+> patched lines survive at a different indent. Every one of them is a line the
+> upstream range itself wrote (`git diff b1c2708..9df8376 -- processor.py`), so
+> the honest claim is indentation-INSENSITIVE identity plus attribution, which is
+> what the numbers above quote; the byte-exact counts are quoted here so a later
+> harness that greps raw diff lines knows why they differ.
+>
+> Verification that the hub contract survived: `platform/tests/
+> test_reset_source.py` (17 tests, passes in-image) drives the vendored modules
+> with a stub yt-dlp that records its own `argv[0]`, so the hub's gate wrapper is
+> proven to head BOTH yt-dlp calls in the NEW download path (a gate regressing to
+> a plain `yt-dlp` literal is the silent failure mode here), that a reset obeys
+> the DrivePod ownership contract (`createdAt` survives the merged sidecar), that
+> the stale FrogRock transcode is invalidated and only `<vid>.reset.*` scratch is
+> ever cleaned, and that scoped `clear-tuned` passes a selection through while an
+> empty body stays today's library-wide press. `config.py` is identical between
+> the pins, so the vendored copy (the hub's `db_path`/`catalog_path`/`ytdlp`/
+> `bgutil_url`/`cookies_file` knobs) was deliberately left untouched.
 
 > **2026-11-18 re-vendor (02f75aa → b1c2708).** One upstream commit, the owner's
 > "the retune list is empty whenever I come back, even though I left it running"

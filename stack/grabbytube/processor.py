@@ -211,6 +211,371 @@ def _sanitize_ext(name: str) -> str:
     return _sanitize(base) + ext
 
 
+def invalidate_transcode_sidecar(vid: str) -> None:
+    """Remove a stale FrogRock transcode sidecar for this track's MP3.
+
+    FrogRock caches a transcode of each non-target original as
+    ``<vid>.mp3.tr64k.mp3`` alongside the source. When that source is replaced,
+    the derivative was built from the *old* audio and is no longer a valid
+    cache of the new one - delete it so the next play rebuilds from the current
+    source. Deleting beats relying on mtimes: a replacement that hardlinks a
+    pre-existing blob in (the hub's shared tuner store) carries the blob's own,
+    possibly OLDER, timestamp, which would read as a fresh sidecar. Best
+    effort: a missing sidecar (nothing ever transcoded) is not an error.
+
+    Lives here rather than in tunester.py because both the tuner's replacement
+    and the "back to source" reset need it, and tunester.py imports this
+    module - the other direction would be a cycle.
+    """
+    sidecar = settings.output_path / vid / f"{vid}.mp3.tr64k.mp3"
+    if not sidecar.exists():
+        return
+    try:
+        sidecar.unlink()
+    except OSError as e:
+        logger.warning(f"could not remove transcode sidecar {sidecar}: {e}")
+        return
+    logger.info(f"invalidated transcode sidecar {sidecar}")
+
+
+# --- "Back to source" (reset) plumbing ------------------------------------
+
+
+def reset_prefix(video_id: str) -> str:
+    """Namespace for one reset's scratch files: ``<video_id>.reset.``.
+
+    yt-dlp names its raw download after the requested output template and its
+    thumbnail after ``%(id)s``, so a reset run into a folder that already holds
+    ``<vid>.mp3`` / ``<vid>.json`` / ``<vid>-small.webp`` would have the track's
+    own files mistaken for download products. A literal ``reset`` component in
+    the template puts every scratch artifact - raw audio, thumbnail, partials -
+    under one glob that can never name a track's own file, which is what the
+    cleanup and the file scan below key on.
+    """
+    return f"{video_id}.reset."
+
+
+def clean_reset_temps(video_dir: Path, prefix: str) -> None:
+    """Delete every ``<prefix>*`` scratch file in a track directory.
+
+    Runs before a reset writes anything (a crash mid-reset leaves its partials
+    behind, and the next attempt must not treat yesterday's leftovers as its
+    own output) and again on every exit path, so a failed reset never parks
+    scratch files in a folder DrivePod audits for exactly one mp3, one json and
+    at most two thumbnails.
+    """
+    for f in sorted(video_dir.glob(f"{prefix}*")):
+        if f.is_file():
+            try:
+                f.unlink()
+            except OSError as e:
+                logger.warning(f"could not remove reset temp {f}: {e}")
+
+
+def merge_sidecar_json(json_path: Path, fallback: dict, **fields) -> dict:
+    """Rewrite a track's per-item JSON with SOME keys replaced, the rest kept.
+
+    A reset must not delete this file: its ``createdAt`` is the ownership
+    marker DrivePod's ``sidecarIsGrabbyAuthored`` reads (without it the folder
+    looks like DrivePod's own leftover and gets reclaimed as an orphan), and it
+    is the only per-track copy of channelId/publishedAt that
+    ``revertForeignGrabbyRows`` restores from. Writing the new values into the
+    text already there keeps every key this app does not manage; the catalog
+    entry is the fallback when the sidecar is missing or torn.
+    """
+    try:
+        data = json.loads(json_path.read_text())
+        if not isinstance(data, dict):
+            data = dict(fallback)
+    except (json.JSONDecodeError, OSError):
+        data = dict(fallback)
+    data.update(fields)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    return data
+
+
+async def fetch_source_audio(video_id: str, url: str, *, video_dir: Path,
+                             mp3_target: Path, small_thumb: Path, log,
+                             prefix: str | None = None, status_cb=None) -> dict:
+    """Fetch a video's best audio and build the MP3 the library wants.
+
+    The ONE place that says how GrabbyTube turns a YouTube upload into a
+    library MP3: the harvest (`process_job`) and the "back to source" reset both
+    run through it, so a format/bitrate change lands once. `mp3_target` and
+    `small_thumb` are the caller's choice - a harvest writes straight onto the
+    names the track will keep, a reset writes BESIDE them and promotes only once
+    the new file has been probed, so a failed reset cannot damage audio the
+    owner already has. With `prefix` (see reset_prefix) the download is asked
+    for that name; without it the output pattern and the file scan are exactly
+    what the harvest has always used.
+
+    Returns ``{mp3, info, ffprobe_meta, meta, raw, thumb_src, thumb_ok}`` with
+    every file STILL IN PLACE - the caller promotes the MP3 and deletes the
+    scratch. Raises on a failed download or transcode; nothing is deleted here,
+    because on a failure the track's existing files must be untouched.
+    `status_cb`, when given, is called with "transcoding" just before ffmpeg
+    runs, so the harvest's job row shows the status it always showed.
+    """
+    outtmpl = (str(video_dir / f"{prefix}%(ext)s") if prefix
+               else str(video_dir / "%(id)s.%(ext)s"))
+
+    # Build yt-dlp download command. settings.ytdlp is the plain binary
+    # upstream; the hub points it at the flock gate wrapper so harvests queue
+    # rather than hammering one Google session.
+    cmd = [settings.ytdlp]
+    cmd.extend(_get_yt_dlp_base_flags())
+    cmd.extend([
+        "-f", "b[acodec!=none][height<=360]/b[acodec!=none]/ba/b",
+        "--write-thumbnail",
+        "--no-overwrites",
+        "--continue",
+        "--retries", "3",
+        "--fragment-retries", "3",
+        "--extractor-retries", "3",
+        "-o", outtmpl,
+        url,
+    ])
+
+    # Extract info first
+    info_cmd = [settings.ytdlp]
+    info_cmd.extend(_get_yt_dlp_base_flags())
+    info_cmd.extend(["--dump-json", url])
+
+    log(f"CMD: {' '.join(cmd)}")
+    log(f"INFO: {' '.join(info_cmd)}")
+    proc = await asyncio.create_subprocess_exec(
+        *info_cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    info_stdout, _ = await proc.communicate()
+    info = None
+    if proc.returncode == 0:
+        info = json.loads(info_stdout.decode("utf-8", errors="replace"))
+
+    # Download
+    rc, _, stderr = await _run(cmd)
+    if rc != 0:
+        stderr_text = stderr.decode(errors="replace") if stderr else ""
+        raise RuntimeError(f"yt-dlp failed: {stderr_text[:300]}")
+
+    # Find the downloaded file (and the thumbnail beside it)
+    fresh = sorted(f for f in video_dir.iterdir() if f.is_file())
+    if prefix:
+        # Only this run's scratch counts; the track's own mp3/json/thumbnail
+        # sit in the same folder and would be mistaken for download products.
+        fresh = [f for f in fresh if f.name.startswith(prefix)]
+    downloaded_file = None
+    for f in fresh:
+        if f == mp3_target:      # the staged target is never its own input
+            continue
+        if f.suffix.lower() not in (".jpg", ".jpeg", ".webp", ".png", ".json"):
+            downloaded_file = str(f)
+            break
+    # The full-size thumbnail beside it. The resized small webp the library
+    # serves is excluded: it is an OUTPUT name, and treating a leftover copy of
+    # it as this download's thumbnail would have ffmpeg rewrite the file onto
+    # itself and then delete it (which is what the harvest used to do to a
+    # track whose mp3 had been removed but whose artwork survived).
+    thumb_src = next((f for f in fresh
+                      if f != small_thumb
+                      and f.suffix.lower() in (".jpg", ".jpeg", ".webp", ".png")),
+                     None)
+    if not downloaded_file or not Path(downloaded_file).exists():
+        raise RuntimeError("Download completed but output file not found")
+
+    log(f"Transcoding: {Path(downloaded_file).name}")
+
+    # Transcode to MP3 (inside video_dir)
+    # Embed metadata from yt-dlp info into the MP3
+    ffprobe_meta = {}
+    if isinstance(info, dict):
+        cats = info.get("categories", [])
+        ffprobe_meta = {
+            "title": info.get("title", ""),
+            "artist": info.get("uploader", "") or info.get("channel", ""),
+            "album": info.get("playlist_title", ""),
+            "genre": cats[0] if isinstance(cats, list) and cats else "",
+            "date": info.get("upload_date", "")[:4] if info.get("upload_date") else "",
+        }
+
+    ff_cmd = [
+        "ffmpeg", "-y", "-i", downloaded_file,
+        "-codec:a", "libmp3lame",
+    ]
+    # Apply bitrate setting (CBR or VBR)
+    if settings.audio_bitrate_mode.lower() == "vbr":
+        ff_cmd.extend(["-q:a", "2"])  # VBR quality 2 (~160-250k avg)
+    else:
+        ff_cmd.extend(["-b:a", settings.audio_bitrate])
+    ff_cmd.extend([
+        "-ar", str(settings.audio_sample_rate),
+        "-ac", str(settings.audio_channels),
+        "-id3v2_version", "3",
+    ])
+    # Add metadata tags
+    for tag_key, tag_val in ffprobe_meta.items():
+        if tag_val:
+            ff_cmd.extend(["-metadata", f"{tag_key}={tag_val}"])
+    ff_cmd.extend(["-map_metadata", "0", str(mp3_target)])
+
+    if status_cb:
+        status_cb("transcoding")
+    rc, ffmpeg_stdout, ffmpeg_stderr = await _run(ff_cmd)
+    if rc != 0:
+        err = ffmpeg_stderr.decode(errors="replace") if ffmpeg_stderr else ""
+        raise RuntimeError(f"ffmpeg failed: {err[:200]}")
+    if not mp3_target.exists():
+        raise RuntimeError("Transcode finished but MP3 not found")
+
+    # Process thumbnail -> resize to small webp. An artwork file the folder
+    # already had counts as good (thumb_ok feeds thumbnailPath), so a download
+    # that yields no thumbnail never leaves a track with none.
+    thumb_ok = small_thumb.exists()
+    if thumb_src:
+        try:
+            await _run([
+                "ffmpeg", "-y", "-i", str(thumb_src),
+                "-vf", "scale=400:225:force_original_aspect_ratio=decrease",
+                "-y", str(small_thumb),
+            ])
+            if small_thumb.exists():
+                thumb_ok = True
+                log(f"Thumbnail resized: {small_thumb.name}")
+        except Exception as e:
+            log(f"Thumbnail resize failed: {e}")
+
+    # Get final metadata from the MP3
+    meta = await _get_audio_metadata(mp3_target)
+
+    return {
+        "mp3": mp3_target,
+        "info": info,
+        "ffprobe_meta": ffprobe_meta,
+        "meta": meta,
+        "raw": Path(downloaded_file),
+        "thumb_src": thumb_src,
+        "thumb_ok": thumb_ok,
+        "small_thumb": small_thumb,
+    }
+
+
+async def process_reset_job(jid: int, job: dict) -> None:
+    """Put a track's ORIGINAL YouTube audio back where tunester's file sits.
+
+    The tuner's counterpart: where tunester replaces the file with a verified
+    studio rip, this replaces it with the source the library started from. Two
+    sources, best one first:
+
+    - ``<vid>.mp3.bak`` - the pre-conversion master convert_library.py kept
+      (byte-faithful YouTube audio carrying its own original ID3 tags).
+      Restored by copy, so the master survives the next tune/reset cycle and
+      the whole operation is a local file copy: no network, no PO-token queue,
+      works while YouTube is down.
+    - otherwise re-download the very video id the track was built from. Every
+      track tuned after that conversion has nothing local to go back to, so
+      YouTube's own upload is the only faithful audio left.
+
+    The new audio is staged as ``<vid>.reset.mp3`` and only takes the track's
+    name once it exists and has been probed: a reset that dies halfway leaves
+    the tuned delivery exactly as it was. The sidecar JSON is MERGED (see
+    merge_sidecar_json) and `tuned` goes false together with the names and
+    duration the source audio itself carries - the file IS the YouTube upload
+    again, so the next tunester run queries the name that upload has.
+    """
+    video_id = (job.get("video_id") or "").strip()
+    if not video_id:
+        raise RuntimeError("reset job has no video_id")
+    url = (job.get("url") or "").strip() or f"https://www.youtube.com/watch?v={video_id}"
+    video_dir = settings.output_path / video_id
+    prefix = reset_prefix(video_id)
+    stage = video_dir / f"{prefix}mp3"       # new audio, before it is promoted
+    bak = video_dir / f"{video_id}.mp3.bak"  # pre-conversion master, if kept
+
+    def log(msg: str) -> None:
+        logger.info(f"[{jid}] {msg}")
+
+    entry = next((t for t in load_catalog() if t.get("videoId") == video_id), None)
+
+    def promote(meta: dict, info: dict) -> dict:
+        """Rewrite the bookkeeping, then move the staged MP3 into the slot.
+
+        createdAt is deliberately NOT touched: it is the ownership marker
+        DrivePod reads and the clock its purge and clustering pin. A brand new
+        sidecar gets now(). The catalog write mirrors the merged sidecar, so the
+        two can never disagree; os.replace is atomic, so a reader never sees a
+        half-written audio file.
+        """
+        title = (meta.get("title") or info.get("title")
+                 or (entry or {}).get("title") or video_id)
+        artist = (meta.get("artist") or info.get("uploader") or info.get("channel")
+                  or (entry or {}).get("author") or "")
+        fields = {
+            "videoId": video_id,
+            "channelId": info.get("channel_id") or (entry or {}).get("channelId") or "",
+            "title": title,
+            "author": artist,
+            "publishedAt": info.get("upload_date") or (entry or {}).get("publishedAt") or "",
+            "thumbnailPath": (f"{video_id}/{video_id}-small.webp"
+                              if (video_dir / f"{video_id}-small.webp").exists()
+                              else (entry or {}).get("thumbnailPath")),
+            "audioPath": f"{video_id}/{video_id}.mp3",
+            "duration": meta.get("duration", 0),
+            "tuned": False,
+            "createdAt": (entry or {}).get("createdAt")
+                         or datetime.now(timezone.utc).isoformat(),
+        }
+        merged = merge_sidecar_json(video_dir / f"{video_id}.json", dict(fields),
+                                    **fields)
+        os.replace(stage, video_dir / f"{video_id}.mp3")
+        invalidate_transcode_sidecar(video_id)
+        if entry is None:
+            add_track(merged)
+        else:
+            update_track(video_id, **{k: merged[k] for k in fields})
+        update_index_file()
+        log(f"reset to source: {artist} - {title}")
+        return merged
+
+    update_job(jid, status="downloading")
+    log(f"Resetting to source: {(entry or {}).get('title') or video_id}")
+    video_dir.mkdir(parents=True, exist_ok=True)
+    clean_reset_temps(video_dir, prefix)
+
+    try:
+        if bak.is_file():
+            update_job(jid, status="transcoding")
+            log(f"restoring from {bak.name} (kept pre-tunester master)")
+            shutil.copyfile(bak, stage)
+            meta = await _get_audio_metadata(stage)
+            if not meta.get("duration"):
+                raise RuntimeError("backup audio did not probe as playable")
+            merged = promote(meta, {})
+        else:
+            got = await fetch_source_audio(
+                video_id, url, video_dir=video_dir, mp3_target=stage,
+                small_thumb=video_dir / f"{video_id}-small.webp",
+                log=log, prefix=prefix)
+            merged = promote(got["meta"], got["info"] if isinstance(got["info"], dict) else {})
+            # Scratch goes only after the promote: the track already has the
+            # new audio by then, and the raw download/thumb are pure temp.
+            for path in (got["raw"], got["thumb_src"]):
+                if path is not None:
+                    try:
+                        Path(path).unlink(missing_ok=True)
+                    except OSError as e:
+                        log(f"could not remove {path}: {e}")
+        update_job(jid, status="completed", output_file=str(video_dir / f"{video_id}.mp3"),
+                   title=merged["title"], artist=merged["author"])
+    except Exception as e:
+        err_msg = str(e)[:500]
+        logger.error(f"[{jid}] Reset failed: {err_msg}")
+        update_job(jid, status="failed", error=err_msg)
+    finally:
+        clean_reset_temps(video_dir, prefix)
+
+
 async def _run(cmd: list[str]) -> tuple[int, bytes, bytes]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -278,9 +643,17 @@ async def process_job(jid: int):
             {video_id}.mp3
             {video_id}-small.webp
             {video_id}.json
+    A job whose kind is 'reset' re-fetches a track that is ALREADY in the
+    library, so it goes to its own handler: the mp3 whose presence short-
+    circuits the download below is exactly what a reset is there to replace,
+    and the fresh-harvest bookkeeping would stomp the track's ownership marker.
     """
     job = get_job(jid)
     if not job:
+        return
+
+    if (job.get("kind") or "download") == "reset":
+        await process_reset_job(jid, job)
         return
 
     video_id = job.get("video_id", "")
@@ -300,140 +673,26 @@ async def process_job(jid: int):
         update_job(jid, status="completed", output_file=str(mp3_path))
         return
 
-    outtmpl = str(video_dir / "%(id)s.%(ext)s")
-
-    # Build yt-dlp download command. settings.ytdlp is the plain binary
-    # upstream; the hub points it at the flock gate wrapper so harvests queue
-    # rather than hammering one Google session.
-    cmd = [settings.ytdlp]
-    cmd.extend(_get_yt_dlp_base_flags())
-    cmd.extend([
-        "-f", "b[acodec!=none][height<=360]/b[acodec!=none]/ba/b",
-        "--write-thumbnail",
-        "--no-overwrites",
-        "--continue",
-        "--retries", "3",
-        "--fragment-retries", "3",
-        "--extractor-retries", "3",
-        "-o", outtmpl,
-        job["url"],
-    ])
-
-    downloaded_file = None
-    info = None
+    # Fetch and transcode through the shared engine (see fetch_source_audio):
+    # a first harvest writes straight onto the names the track keeps.
     try:
-        # Extract info first
-        info_cmd = [settings.ytdlp]
-        info_cmd.extend(_get_yt_dlp_base_flags())
-        info_cmd.extend(["--dump-json", job["url"]])
+        got = await fetch_source_audio(
+            video_id, job["url"], video_dir=video_dir, mp3_target=mp3_path,
+            small_thumb=video_dir / f"{video_id}-small.webp",
+            log=lambda msg: logger.info(f"[{jid}] {msg}"),
+            status_cb=lambda st: update_job(jid, status=st))
+        info = got["info"] if isinstance(got["info"], dict) else {}
+        ffprobe_meta = got["ffprobe_meta"]
+        meta = got["meta"]
+        thumb_path = str(got["small_thumb"]) if got["thumb_ok"] else None
 
-        logger.info(f"[{jid}] CMD: {' '.join(cmd)}")
-        logger.info(f"[{jid}] INFO: {' '.join(info_cmd)}")
-        proc = await asyncio.create_subprocess_exec(
-            *info_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        info_stdout, _ = await proc.communicate()
-        if proc.returncode == 0:
-            info = json.loads(info_stdout.decode("utf-8", errors="replace"))
-
-        # Download
-        rc, _, stderr = await _run(cmd)
-        if rc != 0:
-            stderr_text = stderr.decode(errors="replace") if stderr else ""
-            raise RuntimeError(f"yt-dlp failed: {stderr_text[:300]}")
-
-        # Find the downloaded file
-        for f in video_dir.iterdir():
-            if f.suffix.lower() not in (".jpg", ".jpeg", ".webp", ".png", ".json"):
-                downloaded_file = str(f)
-                break
-
-        if not downloaded_file or not Path(downloaded_file).exists():
-            raise RuntimeError("Download completed but output file not found")
-
-        update_job(jid, status="transcoding")
-        logger.info(f"[{jid}] Transcoding: {Path(downloaded_file).name}")
-
-        # Transcode to MP3 (inside video_dir)
-        # Embed metadata from yt-dlp info into the MP3
-        ffprobe_meta = {}
-        if isinstance(info, dict):
-            cats = info.get("categories", [])
-            ffprobe_meta = {
-                "title": info.get("title", ""),
-                "artist": info.get("uploader", "") or info.get("channel", ""),
-                "album": info.get("playlist_title", ""),
-                "genre": cats[0] if isinstance(cats, list) and cats else "",
-                "date": info.get("upload_date", "")[:4] if info.get("upload_date") else "",
-            }
-
-        ff_cmd = [
-            "ffmpeg", "-y", "-i", downloaded_file,
-            "-codec:a", "libmp3lame",
-        ]
-        # Apply bitrate setting (CBR or VBR)
-        if settings.audio_bitrate_mode.lower() == "vbr":
-            ff_cmd.extend(["-q:a", "2"])  # VBR quality 2 (~160-250k avg)
-        else:
-            ff_cmd.extend(["-b:a", settings.audio_bitrate])
-        ff_cmd.extend([
-            "-ar", str(settings.audio_sample_rate),
-            "-ac", str(settings.audio_channels),
-            "-id3v2_version", "3",
-        ])
-        # Add metadata tags
-        for tag_key, tag_val in ffprobe_meta.items():
-            if tag_val:
-                ff_cmd.extend(["-metadata", f"{tag_key}={tag_val}"])
-        ff_cmd.extend(["-map_metadata", "0", str(mp3_path)])
-
-        rc, ffmpeg_stdout, ffmpeg_stderr = await _run(ff_cmd)
-        if rc != 0:
-            stderr = ffmpeg_stderr.decode(errors="replace") if ffmpeg_stderr else ""
-            raise RuntimeError(f"ffmpeg failed: {stderr[:200]}")
-
-        if not mp3_path.exists():
-            raise RuntimeError("Transcode finished but MP3 not found")
-
-        # Process thumbnail -> resize to small webp
-        thumb_path = None
-        thumb_files = list(video_dir.glob("*.*"))
-        for tf in thumb_files:
-            if tf.suffix.lower() in (".jpg", ".jpeg", ".webp", ".png"):
-                original_thumb = tf
-                break
-        else:
-            original_thumb = None
-
-        if original_thumb:
-            small_thumb = video_dir / f"{video_id}-small.webp"
-            try:
-                await _run([
-                    "ffmpeg", "-y", "-i", str(original_thumb),
-                    "-vf", "scale=400:225:force_original_aspect_ratio=decrease",
-                    "-y", str(small_thumb),
-                ])
-                if small_thumb.exists():
-                    thumb_path = str(small_thumb)
-                    logger.info(f"[{jid}] Thumbnail resized: {small_thumb.name}")
-            except Exception as e:
-                logger.warning(f"[{jid}] Thumbnail resize failed: {e}")
-            # Clean up original thumbnail
-            try:
-                original_thumb.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-        # Get final metadata from the MP3
-        meta = await _get_audio_metadata(mp3_path)
-
-        # Clean up the downloaded raw audio file
-        try:
-            Path(downloaded_file).unlink(missing_ok=True)
-        except OSError:
-            pass
+        # Clean up the raw download and the full-size thumbnail
+        for path in (got["raw"], got["thumb_src"]):
+            if path is not None:
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         # Write per-item metadata JSON (DrivePod-compatible schema).
         # audioPath/thumbnailPath stay RELATIVE and unprefixed on purpose:
