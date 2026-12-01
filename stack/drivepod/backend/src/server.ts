@@ -1895,6 +1895,22 @@ export function parseYtDlpPubDate(json: any): Date | undefined {
   return undefined;
 }
 
+/**
+ * True when a scrape failure is yt-dlp telling us the tab does not exist rather
+ * than a failure to read it. yt-dlp marks this `ExtractorError(expected=True)`
+ * (`extractor/youtube/_tab.py`: `This channel does not have a {tab} tab`) but still
+ * exits 1, and `--ignore-errors` cannot absorb it because it is raised for the tab
+ * itself. `--break-on-reject` would stop a playlist mid-scan on one such error, so
+ * the classification lives in the caller, not in the command line.
+ */
+export function scrapeFailureIsAbsentTab(err: unknown): boolean {
+  const e = err as { stderr?: unknown; killed?: boolean };
+  if (typeof e?.stderr !== 'string') return false;
+  // A timeout/kill is never an absent tab, whatever the child printed on the way out.
+  if (e.killed) return false;
+  return /does not have a[^\n]*\btab\b/i.test(e.stderr);
+}
+
 async function scrapeTab(channelId: string, tab: string, maxDays: number, scrapeIgnore: boolean): Promise<any[]> {
   const url = `https://www.youtube.com/channel/${channelId}/${tab}`;
   try {
@@ -1933,6 +1949,17 @@ async function scrapeTab(channelId: string, tab: string, maxDays: number, scrape
     // (2026-11-30: 1 231 scrapeTab timeouts in one log rotation, none of them
     // visible from the harvest's own accounting). safeExec has already printed the
     // full command and the child's stderr.
+    //
+    // The one failure that is NOT a missed scan: yt-dlp raises `expected=True` for
+    // a channel that has no such tab at all ("This channel does not have a streams
+    // tab"), which is an empty result by definition, not discovery degradation.
+    // Counting it would put `⚠️ N scrape(s) FAILED` on every round forever (75 of
+    // this deployment's 337 channels have no streams tab) and so hide the failures
+    // that matter.
+    if (scrapeFailureIsAbsentTab(err)) {
+      console.log(`ℹ️  [Discovery] ${channelId} has no ${tab} tab — nothing to scan`);
+      return [];
+    }
     harvestStatus.scrapeFailures++;
     let reason = 'error';
     if (err && typeof err === 'object') {

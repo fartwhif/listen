@@ -1927,6 +1927,37 @@ exec sleep 3600
       && huge22.stdout.length > 2048 && huge22.stdout.length <= 2048 + CHUNK,
     `len 200=${big22.stdout.length} 1600=${huge22.stdout.length} bound=${2048 + CHUNK}`);
 }
+
+// ── 23. scrapeFailureIsAbsentTab — "no such tab" is not a failed scan ──
+// Why this exists: 75 of this deployment's 337 channels have no streams tab, and
+// yt-dlp exits 1 on `This channel does not have a streams tab` even though it marks
+// that error expected=True. Counted as a failure, every round summary would carry
+// `⚠️ 75 scrape(s) FAILED` forever — and a warning printed every round is a warning
+// nobody reads, which is exactly how 1 231 real timeouts stayed invisible for a day.
+{
+  const absent23 = (stderr, killed = false) => ({ killed, code: killed ? null : 1, stderr });
+  const ytMsg23 = (tab) =>
+    `ERROR: [youtube:tab] UCXQVACzlduTbwwP_dFf8QCA: This channel does not have a ${tab} tab`;
+  t('an absent-tab error is NOT a scrape failure',
+    server.scrapeFailureIsAbsentTab(absent23(ytMsg23('streams')))
+      && server.scrapeFailureIsAbsentTab(absent23(ytMsg23('shorts')))
+      && server.scrapeFailureIsAbsentTab(absent23('ERROR: This channel does not have a videos tab')),
+    'absent-tab verdicts');
+  t('a timeout/kill is NEVER an absent tab, whatever the child printed on the way out',
+    server.scrapeFailureIsAbsentTab(absent23(ytMsg23('streams'), true)) === false,
+    'the killed flag must win');
+  t('a real scrape failure still counts (timeout, transport error, no stderr yet, non-Error)',
+    server.scrapeFailureIsAbsentTab(absent23('ytdlgate: at the cap (2), waiting for a slot', true)) === false
+      && server.scrapeFailureIsAbsentTab(absent23('ERROR: unable to download JSON metadata: HTTP Error 503')) === false
+      && server.scrapeFailureIsAbsentTab(absent23('')) === false
+      && server.scrapeFailureIsAbsentTab(new Error('boom')) === false
+      && server.scrapeFailureIsAbsentTab(undefined) === false,
+    'failure verdicts');
+  t('the match requires the word "tab" — an uploads-playlist redirect and a stray sentence differ',
+    server.scrapeFailureIsAbsentTab(absent23('ERROR: This channel does not have a uploads playlist')) === false
+      && server.scrapeFailureIsAbsentTab(absent23('ERROR: something does not have a tab, deep inside an unrelated message')) === true,
+    'word-boundary verdicts');
+}
 await prisma.$disconnect();
 console.log(fail === 0 ? `\nT2 PASS — ${pass} assertions\n` : `\nT2 FAIL — ${fail}/${pass + fail} failed\n`);
 process.exit(fail === 0 ? 0 : 1);

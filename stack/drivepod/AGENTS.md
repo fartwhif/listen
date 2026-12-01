@@ -468,6 +468,17 @@
   ends with `📊 [ts] Round: N/M channels, X videos seen, Y inserted in Zs` printed from
   the releasing `finally` (so it prints on the error paths too) plus
   `⚠️ K scrape(s) FAILED … discovery degraded, not empty` when the count is non-zero.
+  **An absent tab is not a failed scrape**: yt-dlp raises `ExtractorError(expected=True)` for
+  a channel with no such tab (`This channel does not have a streams tab`) and still exits 1,
+  and `--ignore-errors` cannot absorb it because it is raised for the tab itself. 75 of this
+  deployment's 337 channels have no streams tab, so counting those would put
+  `⚠️ 75 scrape(s) FAILED` on EVERY round forever — and a warning that fires every round is a
+  warning nobody reads, which is precisely how the 1 231 real timeouts stayed invisible.
+  Exported `scrapeFailureIsAbsentTab(err)` (true only for a non-killed failure whose stderr
+  matches `/does not have a[^\n]*\btab\b/i`) logs a plain
+  `ℹ️  [Discovery] <channel> has no <tab> tab — nothing to scan` and does NOT increment the
+  count. The classification lives in the caller because `--break-on-reject` would otherwise
+  stop an ignore sweep mid-playlist on the first missing tab. T2 §23 locks both directions.
 
 - **`post_live` streams are NOT hard-blocked** (2026-10-29): the `VODFuture`
   gate only blocks `is_live`/`is_upcoming`. YouTube keeps ended streams

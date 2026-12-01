@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `fd127526662bc4899edc280a3b96e9e8f0aa8494` (2026-11-30) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `aa8db2febd7812b61657042466578254825d8d4f` (2026-11-30) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `b1c27088e3e7ce91c2812a8d2d630bf79ab0c7de` (2026-11-18) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `a310334e6ddcdde49bba71bc30555b6903462958` (2026-11-18) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -40,7 +40,33 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ fd12752666
+## `stack/drivepod/` — DrivePod @ aa8db2febd
+
+> **2026-11-30 re-vendor (fd127526 → aa8db2febd).** One upstream commit, a follow-up to
+> the one below: `scrapeTab`'s new failure accounting counted yt-dlp's
+> `expected=True` "This channel does not have a streams tab" (still exit 1, and
+> `--ignore-errors` cannot absorb it because it is raised for the tab itself) as a
+> degraded scan, and **75 of this deployment's 337 channels have no streams tab** — every
+> round summary would have carried `⚠️ 75 scrape(s) FAILED` forever, i.e. a warning nobody
+> reads, which is how the 1 231 real timeouts stayed invisible. Exported
+> `scrapeFailureIsAbsentTab(err)` (true only for a non-killed failure whose stderr matches
+> `/does not have a[^\n]*\btab\b/i`) logs `ℹ️  [Discovery] <channel> has no <tab> tab` and
+> leaves `harvestStatus.scrapeFailures` alone; it lives in the caller because
+> `--break-on-reject` would otherwise stop an ignore sweep mid-playlist on the first
+> missing tab.
+> **`git merge-file` produced `server.ts` CLEAN — 0 conflicts** (upstream touched only
+> `scrapeTab`'s catch and added one helper above it; the hub patches are elsewhere). Patch
+> set **unchanged in content**: vendored-vs-pin sorted non-blank added/removed line-SETS
+> are identical at both pins — the 118 hub lines md5 `dab04ce5…` added over 13 upstream
+> lines md5 `bde575bf…` removed, 11 hunks at DEFAULT context either way (17 at `-U0`); only
+> offsets move. `AGENTS.md` (`5e6f35b4…`) and `tests/pure-logic.test.mjs` (`368335c7…`) are
+> byte-copies of the pin (`cmp`-identical); the merged `server.ts` is `69600f7e…`. **The pin
+> needs an image rebuild**: `COPY stack/drivepod/backend/ ./` bakes `server.ts`; the vendored
+> `AGENTS.md`/`tests/` do not reach the image, and no frontend file changed in the range.
+> Verified live after deploy: `📊 Round: 337/337 channels, 4700 videos seen, 1 inserted in
+> 333s` (the round before the fix took 4 h 53 m and inserted 0), zero gate/download processes
+> with `ppid=1`, both slots free, and the absent-tab channels now log the `ℹ️` line instead of
+> an `🚨`.
 
 > **2026-11-30 re-vendor (351c45bc → fd12752666).** One upstream commit: the hub's
 > harvest starved itself for 5.5 h (`grep -c "at the cap"
