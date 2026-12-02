@@ -893,17 +893,50 @@ def test_generated_nginx_has_no_doubled_braces(two):
     """Regression: the plain-string pieces of a mixed concatenation are NOT
     format-processed, so a `{{` written there reaches the file as two braces -
     nginx then opened a block and closed nothing, and no test was running
-    `nginx -t` to notice. Every emitter here must render single braces only."""
+    `nginx -t` to notice. Every emitter here must render single braces only.
+
+    The SPA shells get a weaker but still load-bearing form of the same rule:
+    they are the built `index.html.dist` with three rewrites spliced in, and the
+    build INLINES the app's critical CSS, so whatever braces that stylesheet
+    holds arrive verbatim. Tailwind 4 is what made them exist. Measured on the two
+    builds the frontend-builder stage produces (`npm ci` + `ng build
+    --configuration=production`, node:22): the v3 build's inlined `<style>` is
+    1 635 B with NO adjacent braces at all; v4's is 6 744 B with three `}}` —
+    `@layer theme{ :root{ … }}`, `@layer base{ html{ … }}`, and the trailing
+    `…}}}` where an `@supports (color:…) { … }` block closes INSIDE
+    `@layer properties { … }` (three adjacent braces, which `str.count` counts as
+    one pair). Built index: 2 363 B → 7 472 B, and every shell inherits those. A
+    shell may therefore carry doubled braces, but never a DIFFERENT number than
+    its source: any pair gen-conf itself introduced would change the count."""
     rendered = {"locations": gen.nginx_locations(two),
                 "maps": gen.nginx_maps(two),
                 "picker": gen.picker_html(two),
                 "supervisor": gen.supervisor_conf(two)}
     rendered.update({f"auth:{n}": b for n, b in gen.auth_pages(two)})
+    # spa_shells COPIES the built index.html, so the honest ceiling is that file,
+    # not an idea of what CSS may contain. No build ⇒ no shells at all.
+    try:
+        with open(f"{gen.SPA_WWW}/index.html.dist") as fh:
+            built = fh.read()
+    except OSError:
+        built = None
     for slug in two["slugs"]:
         shells = dict(gen.spa_shells({**two, **{"slugs": [slug]}}))
+        if built is None:
+            assert not shells, "a shell appeared with no built index to make it from"
+            continue
         assert shells, "no shell for a registered slug"
-        rendered[f"shell:{slug}"] = list(shells.values())[0]
+        body = rendered[f"shell:{slug}"] = list(shells.values())[0]
+        for pair in ("{{", "}}"):
+            assert body.count(pair) == built.count(pair), \
+                f"shell:{slug} introduced {pair} the built index does not have"
+        # gen-conf's three rewrites must be brace-NEUTRAL, whatever the build
+        # put in the shell: the delta between open and close is the source's.
+        assert (body.count("{") - body.count("}")
+                == built.count("{") - built.count("}")), f"shell:{slug}"
     for name, body in rendered.items():
+        if name.startswith("shell:"):
+            continue
         assert "{{" not in body and "}}" not in body, name
         assert body.count("{") == body.count("}"), \
             f"unbalanced braces in {name}: {body.count('{')} vs {body.count('}')}"

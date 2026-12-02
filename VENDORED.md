@@ -88,10 +88,28 @@ moves the real state to `/data`, where the hub keeps it.
 > `var(--)` references 72 → 189, while the total declaration count goes 159 → 155 and
 > `@keyframes` stays 2. Same utilities, more machinery around them.
 
-> **Verified in the rebuilt image + recreated container:** the vendored `postcss.config.json` /
-> `styles.css` / both manifests hash equal to the pin inside `listen-hub:latest`; the gateway serves
-> the freshly built bundle ROOT-anchored, byte-identical to the in-image `/var/www/drivepod` copy;
-> platform suite 0-fail; harvest round clean; WG handshake fresh; public shapes unchanged.
+> **`test_generated_nginx_has_no_doubled_braces` needed adapting and this re-vendor is why.** It
+> asserted `{{`/`}}` absent from every rendered artifact, SPA shells included — but `spa_shells`
+> COPIES the built `index.html.dist`, and the v4 build inlines 6 744 B of critical CSS carrying
+> three `}}` (`@layer theme{:root{…}}`, `@layer base{html{…}}`, and a trailing `…}}}` where an
+> `@supports (color:…){…}` block closes INSIDE `@layer properties{…}`; v3's inlined block was
+> 1 635 B with none, and the built index goes 2 363 B → 7 472 B). The rule guards text gen-conf
+> AUTHORS, so the assertion became per-shell EQUALITY with that file's own `{{`/`}}` counts plus an
+> equal `{`-minus-`}` delta (the three rewrites stay brace-neutral whatever the CSS holds), with a
+> no-build branch. Proven it still fires: a stray `}}` injected into `dock_block` reads shell 4 vs
+> source 3 and fails `introduced }}`; removing it passes — the test docstring carries the measurements.
+>
+> **Verified after `docker compose build` + `up -d --force-recreate`.** In-image: the baked
+> `styles-QBAXQTJF.css` (20 900 B, sha256 `17887baa…`) is **byte-identical to a stylesheet built
+> independently** in `node:22-bookworm-slim` from the same manifest + config, and the gateway serves
+> it plus `main-XGJ4EHE3.js` (389 263 B, `370d28bd…`, `APP_VERSION 1.21.0` unchanged) ROOT-anchored;
+> the baked `dist/server.js` (210 020 B, `eb373b3e…`) equals a fresh `tsc` of the merged vendored
+> tree under BOTH TS 7.0.2 and TS 5.9.3, so the compiler bump ships no changed bytes; baked backend
+> deps read typescript 7.0.2 / tsx 4.23.15 / ts-node ABSENT / express 5.3.0 / express-rate-limit
+> 8.7.5 / node-cron 4.6.0 / @prisma/client 6.19.3, and neither v3 config file exists in the image.
+> Platform suite 428 pass / 0 skip in-image with `LISTEN_TEST_NGINX=1`; every supervisor program
+> RUNNING except demand-driven `vault-owner`; harvest round clean; WG handshake fresh; public shapes
+> unchanged (`listen`/`frogrock` 200, the three library hosts 301 to their mounts).
 >
 > **2026-12-02 re-vendor (`f4110bace1` → `8930c31a3e`): the /api limiter, two bounded
 > regexes, folded format strings.** One upstream commit (`fix(security): cap the /api
