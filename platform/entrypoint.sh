@@ -81,6 +81,27 @@ if [ ! -f "$DATA/.migrated" ]; then
   : > "$DATA/.migrated"
 fi
 
+# ---- nginx spool directories --------------------------------------
+# The directories a worker spools a proxied body into. nginx creates what is
+# missing at 0700 and chowns every directory it finds to the worker user of the
+# conf in effect - at `nginx -t` already, before it serves a request - never
+# lowers a mode, never recurses. So the tree is a first-write-wins identity
+# shared by every nginx that uses the default paths, and a worker whose user did
+# not create it cannot traverse it: the gateway's worker is `www-data`, and a
+# spool directory left `nobody:0700` (which is what a conf with no `user` line
+# hands out - the shape the platform test harness writes when someone runs
+# `python3 -m pytest platform/tests` INSIDE the live container instead of via
+# `docker run`) makes the gateway log `open() ... failed (13: Permission denied)
+# while reading upstream` AFTER `Content-Length` was sent, i.e. a truncated
+# 200/206 rather than an error: in a browser, `net::ERR_CONTENT_LENGTH_MISMATCH`
+# on an mp3 Range read, retried forever. platform/nginxspool.py carries the whole
+# story and the measurements; the two nginxes in this image disagree about the
+# directories constantly, so this has to be a repair that runs repeatedly, not a
+# one-time install.
+#
+# Before `nginx -t` on purpose: that is the first nginx to run, it chowns what it
+# finds, and the modes have to be right by the time it looks.
+python3 "$STACK/platform/nginxspool.py"
 # ---- generated config ----------------------------------------------
 python3 "$STACK/platform/gen-conf.py"
 nginx -t

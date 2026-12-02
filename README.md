@@ -307,6 +307,33 @@ source).
   "tidier" `../DrivePod:/srv/legacy/drivepod:ro` costs a full copy of the media,
   silently, because migrate.py falls back to copying rather than failing.
   Verify any new mount shape with `stat -c %h` on an imported file.
+- **nginx's spool directories are shared, first-write-wins state** and they are
+  `01777`, not nginx's own `0700` (`platform/nginxspool.py`). A worker spools a
+  proxied body bigger than its buffers into `/var/lib/nginx/{proxy,body,…}`, and
+  nginx chowns every directory it FINDS to the worker user its own conf names, at
+  `nginx -t` already, never lowering a mode and never recursing. This image has two
+  worker users: `www-data` (the gateway, Debian's `user` line) and `nobody` (every
+  conf with no `user` line, which is what the platform test harness writes). Whoever
+  gets there first owns the tree, and a worker of the other user then cannot create
+  its spool file — and that denial arrives AFTER `Content-Length`, so the client
+  gets a short body instead of an error: `net::ERR_CONTENT_LENGTH_MISMATCH` on an
+  mp3 Range read, retried forever. `01777` on EVERY directory is the cure — sticky
+  makes ownership irrelevant while still denying one worker the unlink of another's
+  in-flight spool file, and modes alone fix it (ownership is never touched: a rival
+  nginx re-chowns the tree constantly). Sticky on only the five tops is NOT enough —
+  measured, the body was still short — because nginx never re-touches an existing
+  slot directory, so a rival's `nobody:0700` two-digit directory keeps denying every
+  path below it. `install -d -m` creates the five at the right mode at build time,
+  the entrypoint repairs before the first `nginx -t`, `hub reload` repairs before it
+  validates, and the watchdog repairs every 10 s (the only thing that notices a
+  hand-run nginx within seconds).
+- **The platform harness pins its own nginx temp paths** (`_nginx_temp_pins` in
+  `test_gen_conf.py`, contract-tested in `test_nginx_spool.py`) and runs every
+  harness nginx with `-g daemon off;` plus a teardown that asks whether the nginx
+  actually died. Before that, one suite run inside the live container re-chowned the
+  gateway's five spool directories to `nobody:0700` and left eight daemonized
+  nginxes alive holding the temp dirs — the failure mode is invisible until mp3
+  streams start truncating, 24 hours later.
 - **One yt-dlp bucket for the box** (`MAX_CONCURRENT_YTDLP`, default 4): the harvesters
   and the tuner go through `platform/ytdlgated`, which queues on a file lock,
   because they all hammer the same Google session. 4, not 2: DrivePod alone puts 4

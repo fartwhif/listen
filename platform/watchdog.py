@@ -57,6 +57,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 gen_conf = importlib.import_module("gen-conf")
 family = importlib.import_module("family")
+nginxspool = importlib.import_module("nginxspool")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("HUB_DATA_DIR", "/data")
@@ -77,6 +78,25 @@ STATES = ("RUNNING", "STARTING", "STOPPING", "STOPPED", "EXITED", "FATAL",
 
 def log(msg: str) -> None:
     print(f"[watchdog {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def heal_spools() -> None:
+    """Keep /var/lib/nginx usable by the gateway's worker, every pass.
+
+    Those directories are shared, first-write-wins state: an nginx started from a
+    conf with no `user` line runs `nobody` workers and chowns the whole tree to
+    nobody at its own `nginx -t`, and a `www-data` gateway worker left holding a
+    `nobody:0700` ancestor cannot create its spool file - nginx then logs `open()
+    ... failed (13: Permission denied) while reading upstream` after it has
+    already sent `Content-Length` and stops the body short, which reaches a
+    browser as `net::ERR_CONTENT_LENGTH_MISMATCH` on a Range read rather than as
+    an error. This loop is the only thing in the container that runs often enough
+    to notice within seconds of a hand-run nginx doing it, and it is silent
+    unless something actually changed. platform/nginxspool.py has the mechanism
+    and the measurements.
+    """
+    failed: list[str] = []
+    nginxspool.log_repair(nginxspool.heal(failed=failed), log, failed)
 
 
 # ----------------------------------------------------------------- supervisor
@@ -284,6 +304,7 @@ def main() -> int:
     last_scan = 0.0
     attempts: dict[str, Attempt] = {}
     while True:
+        heal_spools()
         current = registry_hash()
         if current != last_hash:
             # First pass applies unconditionally: a container restart must

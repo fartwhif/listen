@@ -177,6 +177,36 @@ COPY nginx ./nginx
 # fastcgi-php.conf and snakeoil.conf there): `cp -r nginx/snippets
 # /etc/nginx/snippets` nests ours one level deep, and every generated
 # `include /etc/nginx/snippets/proxy-svc.conf` then fails `nginx -t`.
+#
+# nginx's spool directories: where a worker puts a proxied body bigger than its
+# buffers and the client has not drained. Debian ships the PARENT only, so nginx
+# creates each child itself at 0700 and chowns every directory it finds to the
+# conf's worker user - a shared, first-write-wins identity, so whichever nginx
+# gets there first owns it and a worker of any other user cannot create its spool
+# file. This image has two worker users: the gateway's `www-data` (Debian's
+# `user` line) and `nobody`, which every conf with no `user` line gets - the
+# platform test harness's confs, run inside the live container. The denial nginx
+# then logs (`open() ... failed (13: Permission denied) while reading upstream`)
+# arrives AFTER `Content-Length`, so the client gets a truncated 200/206 rather
+# than an error: the `net::ERR_CONTENT_LENGTH_MISMATCH` the owner saw on mp3
+# Range reads.
+#
+# 01777 instead of 0700 is what makes ownership irrelevant, and the sticky bit is
+# the part that earns its place - it keeps one worker from unlinking another's
+# spool file while still letting every worker write behind it (measured: a
+# `nobody:0700` slot tree denied a `www-data` worker 2.7 MiB of an 8 MiB proxied
+# body; the same directories at `01777` with owner still `nobody` served all 8
+# MiB with no crit line). Creating them HERE rather than letting the first nginx
+# do it means a fresh container starts with the modes already right for both
+# users, and the repair pass in platform/entrypoint.sh + platform/nginxspool.py
+# has nothing to do until a rival nginx has actually been at the tree.
+#
+# `install -d -m` and not another `mkdir -p` argument: mkdir takes a mode only
+# for what IT creates, so a directory a base image or an earlier layer already
+# made keeps whatever mode it has.
+RUN install -d -m 01777 /var/lib/nginx \
+        /var/lib/nginx/body /var/lib/nginx/proxy /var/lib/nginx/fastcgi \
+        /var/lib/nginx/uwsgi /var/lib/nginx/scgi
 RUN mkdir -p /var/www/hub /etc/stack /etc/supervisor/conf.d \
              /etc/nginx/stack-locations /etc/nginx/conf.d /etc/nginx/snippets \
              /data/users /data/vaults /data/pool/out /data/pool/cache \
@@ -198,6 +228,11 @@ RUN mkdir -p /var/www/hub /etc/stack /etc/supervisor/conf.d \
 
 COPY wireguard/wg0.conf.template /etc/wireguard/wg0.conf.template
 COPY platform/entrypoint.sh /entrypoint.sh
+# The exec bit is applied HERE, not inherited: the repo keeps this file mode
+# 100644 (core.fileMode=false means a local `chmod +x` never reaches the index),
+# so a bare COPY hands ENTRYPOINT a 644 file and the container dies at init with
+# `exec: "/entrypoint.sh": permission denied`.
+RUN chmod 755 /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 
 # 80 gateway (the target of every VPS server_name) | 8090 front broadcaster

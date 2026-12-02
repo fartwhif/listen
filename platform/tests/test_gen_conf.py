@@ -1685,6 +1685,7 @@ def _nginx_tree(tmp_path, loc_body, maps_body):
         f"error_log {tmp_path}/error.log warn;\n"
         "events { worker_connections 128; }\n"
         "http {\n"
+        f"{_nginx_temp_pins(tmp_path)}"
         "  include /etc/nginx/mime.types;\n"
         "  default_type application/octet-stream;\n"
         f"  access_log {tmp_path}/access.log;\n"
@@ -1719,6 +1720,78 @@ def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _nginx_temp_pins(tmp_path):
+    """Every nginx temp path, pinned into the harness tree, as http-level lines.
+
+    These are the directories nginx spools a proxied body into when it is bigger
+    than its buffers, and nginx chowns each one to the worker user the conf in
+    effect names - at `nginx -t` already, before it serves a single request, and
+    without ever lowering the mode. This harness has no `user =` line, so its
+    workers are `nobody`; left on the Debian defaults, one suite run inside the
+    live container re-chowned the GATEWAY's `/var/lib/nginx/proxy` (and its four
+    siblings) to `nobody:0700`. The gateway's worker is `www-data` (Debian's
+    `user` line), so it could then no longer create its spool file: it logged
+    `open() ... failed (13: Permission denied) while reading upstream` and closed
+    the body short AFTER `Content-Length` had been sent, which browsers report as
+    `net::ERR_CONTENT_LENGTH_MISMATCH 206` rather than as a failure. Pinning the
+    paths here is what makes `nginx -t` and every served test touch only the tree
+    they were handed. No mkdir is needed: nginx creates the last component.
+
+    The `1 2` on each line is the levels argument, and it is what keeps the pin
+    faithful to the shape it replaces. Measured here (nginx 1.22.1): a temp path
+    PINNED WITHOUT levels puts its temp file directly in the pinned directory, so
+    the hashed `<hex>/<hexhex>/` slot directories nginx's compiled-in defaults use
+    are never created - `ngx_create_temp_file()` in src/core/ngx_file.c skips them
+    entirely when `level[0] == 0`, and a slow client that makes the default paths
+    spool (it creates `1/` then `1/00/` under the top) makes a levels-less pin
+    create nothing at all. The defaults carry `1 2`, so the pin must too or the
+    harness would be testing a directory layout this deployment never uses.
+
+    They are pinned in the two harness master confs and NOT in
+    `nginx/platform.conf`, which both harness confs `include`: `proxy_temp_path`
+    twice is a fatal `"proxy_temp_path" directive is duplicate` (measured), so a
+    pin in the included file and a pin in the master conf cannot coexist. The
+    harness conf is also the only one a suite run brings into effect, and it is
+    the one with no `user` line.
+
+    The pinned directories stay empty in practice - every body these tests proxy
+    is a few hundred bytes, far inside nginx's buffers - so who owns them is
+    irrelevant to the tests; what matters is that nginx owns up to directories
+    that are not the gateway's.
+    """
+    t = tmp_path / "nginx-temp"
+    return "".join(f"  {name}_temp_path {t} 1 2;\n"
+                   for name in ("proxy", "client_body", "fastcgi", "uwsgi",
+                                "scgi"))
+
+
+def _assert_nginx_gone(pidfile):
+    """Fail here when the harness nginx outlived its fixture.
+
+    A leaked one is silent damage twice over: it keeps serving on a harness port
+    forever, and it is the process holding the shared nginx temp dirs (see
+    `_nginx_temp_pins`). The conf names its own pidfile, so this asks about the
+    master nginx actually created rather than about the Popen handle. Daemonized
+    - the shape this harness used to run in - the Popen child exited the instant
+    it forked, the daemon went on living in a new session under a different pid,
+    nothing in teardown could reach it, and one suite run left eight masters
+    behind, each holding those directories. `-g daemon off;` is the fix; this is
+    the assertion that says so instead of trusting it.
+    """
+    try:
+        pid = int(pidfile.read_text().strip())
+    except (OSError, ValueError):
+        return                          # nginx never got as far as writing one
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        raise AssertionError(f"harness nginx pid {pid} exists, other user")
+    raise AssertionError(
+        f"harness nginx pid {pid} survived teardown and is still running")
 
 
 def _world_readable(root):
@@ -1998,6 +2071,7 @@ def _serve(tmp_path, monkeypatch, start_identity):
         f"error_log {tmp_path}/error.log warn;\n"
         "events { worker_connections 128; }\n"
         "http {\n"
+        f"{_nginx_temp_pins(tmp_path)}"
         "  include /etc/nginx/mime.types;\n"
         "  default_type application/octet-stream;\n"
         f"  access_log {tmp_path}/access.log;\n"
@@ -2021,7 +2095,7 @@ def _serve(tmp_path, monkeypatch, start_identity):
     _world_readable(tmp_path)
 
     srv = start_identity(stub)
-    nginx = subprocess.Popen(["nginx", "-c", str(conf)],
+    nginx = subprocess.Popen(["nginx", "-c", str(conf), "-g", "daemon off;"],
                              stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
     deadline = time.time() + 15
@@ -2030,6 +2104,9 @@ def _serve(tmp_path, monkeypatch, start_identity):
         nginx.terminate()
         nginx.wait(timeout=15)
         srv.shutdown()
+        # Called from the failure paths too, where it stays quiet: nginx exited
+        # (or never started) there, and a clean nginx removes its own pidfile.
+        _assert_nginx_gone(tmp_path / "nginx.pid")
 
     try:
         while time.time() < deadline:

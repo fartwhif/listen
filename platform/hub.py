@@ -24,6 +24,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import envfmt
 import hubdb
+import nginxspool
 
 # Derived, not a literal: HUB_DATA_DIR is what relocates the state directory
 # (compose sets it from HUB_HOST_DIR), and a `hub` invoked inside the container
@@ -475,7 +476,18 @@ def cmd_reload(a) -> int:
     -t` still gets the supervisor half applied, exactly as the watchdog does it:
     programs are validated by supervisor itself, and the old gateway keeps
     serving the partitions that were already live.
+
+    The spool repair goes FIRST because `nginx -t` is itself a claim on those
+    directories: it chowns every spool directory it finds to the worker user the
+    conf names and never lowers a mode, so running it is one way an nginx takes
+    the tree from another. Repairing before the test (and before the reload that
+    starts the repaired worker) is what stops a gateway whose directories some
+    other nginx created from serving truncated bodies - platform/nginxspool.py.
     """
+    failed: list[str] = []
+    nginxspool.log_repair(nginxspool.heal(failed=failed),
+                          lambda m: print(f"hub reload: {m}", file=sys.stderr),
+                          failed)
     r = subprocess.run([sys.executable, os.path.join(HERE, "gen-conf.py")])
     if r.returncode:
         return r.returncode
