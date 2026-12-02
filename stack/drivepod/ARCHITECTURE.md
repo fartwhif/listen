@@ -988,6 +988,20 @@ destructive routes. Access control is the WireGuard perimeter + network
 topology. There are no `/api/auth/*` routes; the `requireAuth` middleware
 referenced in older docs does not exist.
 
+**Every `/api` route is rate-limited** (2026-12-02): `app.use('/api', rateLimit(…))`,
+60 s window, `RATE_LIMIT_MAX = 400` requests per caller, refusal answering
+`429 {"error":"Too many requests — slow down"}` with `RateLimit-*` + `Retry-After`. The
+throttle key is `X-Partition-Slug` + `X-User` when those headers are present (the hub
+gateway sets both, and overwrites a client-sent `X-User`), else the peer address folded
+to its IPv6 /56 — so in the hub one member's flood cannot freeze a sibling's playback,
+while standalone behind its own nginx every LAN client shares one 400/min bucket.
+`trust proxy` stays `false`, so `X-Forwarded-For` never selects a bucket. `/cache` and
+the SPA are NOT throttled — both nginx fronts serve those files themselves (the hub by
+`alias`, `drivepod-ngnix` by `root`), so they reach express only when a caller hits the
+port directly, and static serving is the cheap path. The measured sizing and the reasoning
+are the AGENTS bullet of the same name; T2 §26 locks the cap, the key, and "429 before the
+handler does its work".
+
 ### Status & config
 
 | Method | Path | Behavior |

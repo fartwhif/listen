@@ -14,6 +14,7 @@
     "dotenv": "^16.4.7",
     "express": "^4.22.3",
     "express-fileupload": "^1.5.2",
+    "express-rate-limit": "^8.7.5",
     "multer": "^2.5.0",
     "node-cron": "^4.6.0",
     "prisma": "^6.6.0",

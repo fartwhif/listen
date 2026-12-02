@@ -49,6 +49,16 @@ for (const [key, value] of Object.entries({
 
 const server = require(path.join(ROOT, 'backend/dist/server.js'));
 await new Promise(r => setTimeout(r, 2500)); // let boot side effects settle (no channels → inert)
+// Count this suite's OWN requests to :3000, so §26's "does the harness fit its own
+// ip-keyed bucket?" assertion can never drift out of date when a section adds a probe.
+globalThis.__t2Http = 0;
+{
+  const rawFetch = globalThis.fetch;
+  globalThis.fetch = (...a) => {
+    if (String(a[0]).includes(':3000')) globalThis.__t2Http++;
+    return rawFetch(...a);
+  };
+}
 
 console.log('\n== T2 Pure pipeline logic (real compiled code) ==\n');
 
@@ -1971,6 +1981,31 @@ exec sleep 3600
     server.scrapeFailureIsAbsentTab(absent23('ERROR: This channel does not have a uploads playlist')) === false
       && server.scrapeFailureIsAbsentTab(absent23('ERROR: something does not have a tab, deep inside an unrelated message')) === true,
     'word-boundary verdicts');
+  // The window is BOUNDED ([^\n]{0,200}) because the unbounded form is a DoS target on
+  // exactly the input `js/polynomial-redos` names — many repetitions of "does not have a".
+  // Median of 3 runs, node 24: 150 000 chars ~790 ms and 300 000 ~3.1 s unbounded, ~6 ms
+  // and ~12 ms bounded. 4x the time for 2x the text is the quadratic, and the mechanism
+  // is visible in the shape: every repetition of the literal is a fresh START POSITION for
+  // the scan, and each one walks to the end of the string. The single-run shape ('does not
+  // have a' followed by 600 000 'a's) is LINEAR either way (~1 ms at 600 000 chars,
+  // 0.1 ms at 60 000) because the literal occurs once, so it is the WRONG string to probe
+  // — it would let an open class pass the case below. The widest gap yt-dlp itself prints
+  // is 25 characters (`…a videos, shorts, or live tab`).
+  t('a multi-tab message (the widest gap yt-dlp prints) is still an absent tab',
+    server.scrapeFailureIsAbsentTab(absent23(
+      'ERROR: [youtube:tab] UCXQVACzlduTbwwP_dFf8QCA: This channel does not have a videos, shorts, or live tab')) === true,
+    'the 25-character gap must stay inside the 200-character window');
+  t('the window is finite: "does not have a" + 400 unrelated characters + "tab" is NOT an absent tab',
+    server.scrapeFailureIsAbsentTab(absent23('does not have a' + 'a '.repeat(200) + 'tab')) === false,
+    'a gap past the window is a sentence about something else');
+  t('the bounded form answers the rule\'s own evil input (300 000 chars) in milliseconds',
+    (() => {
+      const hostile = absent23('does not have a'.repeat(20000));
+      const t0 = Date.now();
+      server.scrapeFailureIsAbsentTab(hostile);
+      return Date.now() - t0 < 300;
+    })(),
+    'the unbounded form needs ~3.1 s on this string, so an open class fails here');
 }
 
 // ── 24. the shipped settings profile — one table, and the UI agrees with it ──
@@ -2274,6 +2309,126 @@ exec sleep 3600
   fs.rmSync(path.join(CACHE_DIR, keepVid), { recursive: true, force: true });
   fs.rmSync(path.join(CACHE_DIR, vidC), { recursive: true, force: true });
   fs.rmSync(dirA, { recursive: true, force: true });
+}
+
+// ── 26. the /api limiter — every expensive handler is behind a cap, per member ──
+// Why this exists: all nine routes the Code Scanning scan flagged as "not rate
+// limited" are unauthenticated and four of them do real work per request (a folder
+// sweep, a 15 s GrabbyTube call, an mp3 Range stream, a DB-backed purge). A DoS fix
+// nobody can measure is a guess, so this section measures the cap on the wire: the
+// exact request at which a bucket turns 429, that the cap answers BEFORE the handler
+// does its work, that one member's exhaustion does not freeze the next, and that the
+// suite's own loopback traffic still fits. Runs LAST on purpose: it spends a bucket of
+// its own (`ZProbe26`) and the requests earlier sections make are counted, so it
+// cannot degrade anything above it.
+{
+  const MAX26 = server.RATE_LIMIT_MAX;
+  const preRequests26 = globalThis.__t2Http;
+  const slugOf = (slug, user) => (user === undefined
+    ? { 'X-Partition-Slug': slug }
+    : { 'X-Partition-Slug': slug, 'X-User': user });
+  const hit26 = async (method, p, headers) => {
+    const h = { ...(headers || {}) };
+    if (method === 'POST') h['Content-Type'] = 'application/json';
+    const r = await fetch('http://127.0.0.1:3000' + p, {
+      method, headers: h, body: method === 'POST' ? '{}' : undefined
+    });
+    const hdr = (n) => r.headers.get(n);
+    const combo = hdr('rate-limit') || '', policy = hdr('rate-limit-policy') || '';
+    const field = (k) => { const m = combo.match(new RegExp(`${k}="?(-?\\d+)`)); return m ? +m[1] : null; };
+    const pol = policy.match(/^(\d+)/);
+    return {
+      status: r.status,
+      text: (await r.text().catch(() => '')) || '',
+      limit: hdr('ratelimit-limit') ? +hdr('ratelimit-limit') : (field('limit') ?? (pol ? +pol[1] : null)),
+      remaining: hdr('ratelimit-remaining') ? +hdr('ratelimit-remaining') : field('remaining'),
+      retryAfter: hdr('retry-after'),
+      standard: !!(hdr('ratelimit-limit') || combo || policy)
+    };
+  };
+
+  t('the limiter reports the cap it enforces (RateLimit-* or the RateLimit/Policy pair)',
+    Number.isInteger(MAX26) && MAX26 > 0 && (await hit26('GET', '/api/harvest-status')).limit === MAX26,
+    `RATE_LIMIT_MAX=${MAX26}`);
+
+  // (a) The cap is exact: MAX requests pass, request MAX+1 does not. `harvest-status`
+  // is the flood target on purpose — no DB, no filesystem — so the cost of the proof is
+  // the limiter's own bookkeeping.
+  const t0_26 = Date.now();
+  let fb26 = 0, last26 = null;
+  for (let i = 1; i <= MAX26 + 1; i++) {
+    last26 = await hit26('GET', '/api/harvest-status', slugOf('ZProbe26', 'ZProbe26'));
+    if (last26.status === 429) { fb26 = i; break; }
+  }
+  const floodMs26 = Date.now() - t0_26;
+  t(`a member's ${MAX26}-request window is served in full and request ${MAX26 + 1} is refused`,
+    fb26 === MAX26 + 1, fb26 === 0 ? `never blocked in ${MAX26 + 1} requests` : `first 429 at ${fb26}`);
+  t('a refusal answers with the backoff headers a client can act on',
+    last26?.status === 429 && last26.standard && last26.retryAfter !== null
+      && /Too many requests/.test(last26.text),
+    `${last26?.status} retry-after=${last26?.retryAfter} body=${last26?.text.slice(0, 60)}`);
+  t(`the ${MAX26 + 1}-request flood costs the harness under 30 s`,
+    floodMs26 < 30_000, `${floodMs26} ms`);
+
+  // (b) The key is the partition+member the hub's gate names, so one throttled member
+  // cannot freeze its siblings — and a slug with no gate identity (a loopback call that
+  // only names the mount) is still a bucket of its own.
+  const otherMember26 = await hit26('GET', '/api/harvest-status', slugOf('ZProbe26', 'ZOtherUser'));
+  const slugAlone26 = await hit26('GET', '/api/harvest-status', slugOf('ZProbe26'));
+  t('an exhausted member does not throttle the next member of the same partition',
+    otherMember26.status !== 429, `${otherMember26.status} for X-User=ZOtherUser`);
+  t('a slug with no gate identity is its own bucket (the slug header alone is not a member)',
+    slugAlone26.status !== 429 && slugAlone26.remaining === MAX26 - 1,
+    `${slugAlone26.status} remaining=${slugAlone26.remaining}`);
+
+  // (c) A spoofed X-Forwarded-For cannot buy a new bucket: `trust proxy` stays false
+  // and a custom keyGenerator means express never consults the chain at all.
+  let spoofOpen26 = 0;
+  for (let i = 1; i <= 8; i++) {
+    const r = await hit26('GET', '/api/harvest-status',
+      { ...slugOf('ZProbe26', 'ZProbe26'), 'X-Forwarded-For': `203.0.113.${i}` });
+    if (r.status !== 429) spoofOpen26++;
+  }
+  t('8 spoofed X-Forwarded-For addresses do NOT escape an exhausted bucket', spoofOpen26 === 0,
+    `${spoofOpen26} of 8 answered normally`);
+
+  // (d) The point of the mount: the four handlers the scan flagged answer 429 INSTEAD of
+  // doing the work. A valid-shape-but-absent id would otherwise answer 404/200 from the
+  // handler, and the grabby delete would reach GrabbyTube (unreachable here → 502), so
+  // 429 is proof the limiter ran FIRST, not merely that it exists.
+  const keepRow26 = 'ZKeepRow26';
+  await prisma.video.upsert({
+    where: { videoId: keepRow26 },
+    update: { isGrabby: true },
+    create: { videoId: keepRow26, channelId: 'UCGrabbyTube', title: 'Keep 26',
+      publishedAt: new Date(), audioPath: 'ZKeepRow26/ZKeepRow26.mp3', isGrabby: true }
+  });
+  const countBefore26 = await prisma.video.count();
+  const gated26 = {
+    'GET /api/stream/:id': await hit26('GET', '/api/stream/ZGoneRow26', slugOf('ZProbe26', 'ZProbe26')),
+    'DELETE /api/channels/:id': await hit26('DELETE', '/api/channels/ZGoneChan26', slugOf('ZProbe26', 'ZProbe26')),
+    'POST /api/purge-all': await hit26('POST', '/api/purge-all', slugOf('ZProbe26', 'ZProbe26')),
+    'DELETE /api/video/:id/grabby': await hit26('DELETE', `/api/video/${keepRow26}/grabby`, slugOf('ZProbe26', 'ZProbe26'))
+  };
+  const not429 = Object.entries(gated26).filter(([, r]) => r.status !== 429);
+  t('all 4 flagged handlers answer 429 instead of doing their work',
+    not429.length === 0, not429.map(([k, r]) => `${k} -> ${r.status}`).join('; '));
+  const countAfter26 = await prisma.video.count();
+  const kept26 = await prisma.video.findUnique({ where: { videoId: keepRow26 } });
+  t('the refused work really did not happen (purge purged nothing, the grabby row survives)',
+    countBefore26 === countAfter26 && kept26 !== null,
+    `count ${countBefore26} -> ${countAfter26}, row kept=${!!kept26}`);
+
+  // (e) The honest cost of mounting on /api: everything the earlier sections sent came
+  // from loopback with no slug header, so it shares ONE ip-keyed bucket. It must fit,
+  // and the reported headroom is what a future harness addition is measured against.
+  const own26 = await hit26('GET', '/api/harvest-status');
+  t(`harness loopback traffic (${preRequests26} calls) fits the ip-keyed bucket with headroom`,
+    own26.status !== 429 && own26.remaining !== null
+      && own26.remaining > MAX26 / 2 && own26.remaining >= MAX26 - preRequests26 - 25,
+    `status=${own26.status} remaining=${own26.remaining} after ${preRequests26} harness calls (cap ${MAX26})`);
+
+  await prisma.video.deleteMany({ where: { videoId: keepRow26 } });
 }
 await prisma.$disconnect();
 console.log(fail === 0 ? `\nT2 PASS — ${pass} assertions\n` : `\nT2 FAIL — ${fail}/${pass + fail} failed\n`);

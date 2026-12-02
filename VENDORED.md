@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `f4110bace1bd16b7df06132a2e4690ee17c6dd32` (2026-12-02) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `8930c31a3ed8f3b1790af683a98e2bea78c123db` (2026-12-02) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -41,7 +41,66 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ f4110ba
+## `stack/drivepod/` — DrivePod @ 8930c31
+> **2026-12-02 re-vendor (`f4110bace1` → `8930c31a3e`): the /api limiter, two bounded
+> regexes, folded format strings.** One upstream commit (`fix(security): cap the /api
+> surface…`) closed the last 9 Code Scanning warnings: `app.use('/api', rateLimit(…))`
+> (400/min per caller, 60 s, key = the gate's `X-Partition-Slug` + `X-User`, else the peer
+> address through `ipKeyGenerator`), `[^\n]{0,200}` / `[^\n]{0,512}` replacing two open
+> classes, and 14 `console.log(\`…\`, err.message)` calls folded into the template. The
+> range is 6 files (`AGENTS.md`, `ARCHITECTURE.md`, `backend/package.json`,
+> `backend/package-lock.json`, `backend/src/server.ts`, `tests/pure-logic.test.mjs`); the
+> four docs/manifests install as **byte copies of the pin** (`1d4f28a1…`, `a4ef8526…`,
+> `39d5faaa…`, `fb665d8d…`, plus the test file `d58b14cd…`), and the patched `server.ts`
+> merged with `git merge-file -p --diff3` (base = the `f4110bace1` pin, current = the
+> vendored copy AS OF `de58e57`): **one conflict**, in the `updateIndexFile` catch, because
+> the hub's "return null so nothing is mirrored per member" line sits between the two lines
+> upstream folded — resolved by folding upstream's spelling and KEEPING the hub's extra
+> return. Patch set **unchanged in content**: `server.ts` 116 hub lines (adds md5
+> `22cee86a…`) over 11 upstream (`08b00b15…`), 10 hunks at default context and 15 at `-U0`,
+> at **both** pins, and the vendored merged file is a new blob `626e1108…`; `comm` over the
+> sorted line-sets shows NO hub line departing and none added, and the merged file keeps the
+> `URL_PREFIX` strip (line 132) BEFORE the limiter mount (line 516) — the order that makes
+> the cap apply to `/l/<slug>/api/…` at all.
+>
+> **New hub contract test: `platform/tests/test_rate_limit_contract.py` (11 tests).** The key
+> is only correct if BOTH sides keep their strings, and the producer is this repo: every
+> gated API location must write `X-Partition-Slug: <slug>` AND `X-User $gate_user` (never
+> `$http_x_user`, which IS the client's header), the vendored backend must read exactly
+> those two names, mount after the parsers and before the first `/api` route, keep the mount
+> strip ahead of the mount, never set `trust proxy`, and the vault exporter's UA push must
+> carry the slug header so it lands in its partition's machine bucket and never in a
+> member's. A rename on either side fails here rather than in production, where the only
+> symptom would be "everyone shares one bucket".
+>
+> **Rebuild owed for the BACKEND only.** `COPY stack/drivepod/backend/package*.json` feeds
+> `drivepod-build`'s `npm ci` and `COPY stack/drivepod/backend/` its `dist`, so the limiter
+> and its dependency must bake; the range touches no frontend path, so `frontend-builder`
+> is untouched and the served bundle is still `main-XGJ4EHE3.js` (389 263 B, sha256
+> `370d28bd…`, `APP_VERSION "1.21.0"`) — verified byte-identical in the rebuilt image.
+> Verified inside `listen-hub:latest` (`a4887823bd20`): `express-rate-limit` 8.7.5 in
+> `/srv/stack/drivepod/backend/node_modules`, `rateLimit` present in `dist/server.js`.
+> Platform suite in-image with `LISTEN_TEST_NGINX=1`: **428 passed / 0 skipped**.
+>
+> **Live proof, in the recreated container.** A fresh member key took 400 × 200 and the 401st
+> answered `429` with `RateLimit-Policy: 400;w=60`, `RateLimit-Remaining: 0`,
+> `Retry-After: 58`; a DIFFERENT member of the same partition answered 200 immediately after
+> (no sibling freeze — the reason the key is not the peer address); a slug with no gate
+> identity got its own bucket (`RateLimit-Remaining: 398` right after that flood). Through
+> the GATEWAY with a member cookie, `GET /l/owner/api/harvest-status` carries
+> `RateLimit-Limit: 400` — which is the proof the strip precedes the mount, since a
+> `/l/owner/`-prefixed `req.url` would not match `app.use('/api', …)`. Harvest ran clean
+> afterwards (`Round: 336/336 channels, 4700 videos seen, 0 inserted in 35s`, 0 `at the cap`,
+> 0 `killed after`), WG handshake fresh, and the public shapes are the expected
+> `listen`/`frogrock` 200 + `drivepod`/`grabbytube`/`tunester` 301 to their mounts.
+>
+> **Test gotcha worth recording:** the first draft of that test built its mount pattern as
+> `LIMITER_MARK + r"\{(.*?)\}\)\);"` where `LIMITER_MARK` is the CODE string
+> `app.use('/api', rateLimit(` — its live parens become extra capturing groups and
+> `re.search` dies with `missing ), unterminated subpattern`, which reads as "the mount is
+> missing" (the opposite conclusion). `re.escape` the code-text half; the two regex-window
+> patterns had the same bug in their escaping of the shipped JS regexes (`\\.` vs `\.`).
+
 > **2026-12-02 re-vendor (`5c86a2551f` → `f4110bace1`).** Dependabot cleanup, landed as three
 > upstream commits: `b18e4e0b30` (backend `overrides`: effect 3.21.0 → 3.22.6, deepmerge-ts
 > 7.1.5 → 8.0.2 — both are EXACT pins of `@prisma/config` 6.19.3, so a range edit cannot reach a

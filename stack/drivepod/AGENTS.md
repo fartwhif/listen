@@ -523,6 +523,89 @@
   and no new rule class (the 9 that remain were all already there as warnings).
   `DRIVEPOD_YTDLP` is documented in `.env.example`; unset is plain `yt-dlp`, which is
   exactly what the standalone container does.
+- **The /api surface is rate-limited; the two scan-flagged regexes are BOUNDED; a
+  format string is one string** (2026-12-02, the second Code Scanning round: 4
+  `js/missing-rate-limiting`, 3 `js/tainted-format-string`, 2 `js/polynomial-redos`,
+  all severity `warning` — the 9 that survived the ARGV/containment round).
+  - **`app.use('/api', rateLimit({ windowMs: 60_000, limit: 400, keyGenerator:
+    rateLimitKey, standardHeaders: true, legacyHeaders: false }))`** sits after the body
+    parsers and before `/cache`'s static mount. The rule models protection as the
+    handler's middleware ANCESTRY (probe-verified: an `app.use` on `/api` covers the
+    handlers under it, a mount on a path the flagged handler does not share does NOT),
+    so the prefix mount is what closes all four at once — including
+    `GET /api/stream/:videoId`, which the scan flags because it opens an mp3.
+    Being AFTER the parsers is not free-floating: measured both ways, a throttled POST
+    answers 429 + JSON + `Retry-After` either way and an over-limit body answers 413
+    either way, but only the parsers-first order keeps a 413 out of the bucket (limiter
+    first: the 413 carries `ratelimit-remaining: 0`, i.e. a client POSTing oversized
+    garbage spends a slot on a request that never reached a handler).
+    New dependency: `express-rate-limit` 8.7.5 (its own deps: `ip-address` 10.7.7 and a
+    nested `debug` 4.4.3 + `ms` 2.1.3), added to `backend/package.json` and regenerated
+    into the lock with the builder image's own npm 10.8.2.
+    The cap is MEASURED, not picked: a member's own access-log traffic peaked at
+    **24 req/min for an entire partition** (81 min sampled; 7 of them the stream) and a
+    single playing tab is ~12/min, so 400/min is ~16x a member's peak while a 500 req/s
+    hammer is refused with `RateLimit-*` + `Retry-After`.
+    The key is **`X-Partition-Slug` + `X-User`** when present — the hub gate's headers,
+    which nginx SETS (a client-sent `X-User` is overwritten), because in the hub every
+    request reaches a partition's backend from 127.0.0.1 and an IP key would give a whole
+    partition one bucket. With no slug header the key is `req.ip` folded by
+    `ipKeyGenerator` (IPv6 → /56, so a subscriber block cannot mint one bucket per
+    address). `trust proxy` stays `false` ON PURPOSE: XFF arrives from both nginx layers
+    and the chain express would trust is unbounded (the container's nginx appends whatever
+    its peer sent — the VPS, seen through a WireGuard mesh, so a mesh peer can forge an
+    entry), and a custom `keyGenerator` means express never consults XFF at all. The two
+    validations that would nag about this shape (`ERR_ERL_PERMISSIVE_TRUST_PROXY`,
+    `ERR_ERL_UNEXPECTED_X_FORWARDED_FOR`) live INSIDE the package's own `keyGenerator`,
+    which `keyGenerator:` replaces (read from `dist/index.cjs`: `validations2.trustProxy`
+    and `.xForwardedForHeader` are called only from that default keyGenerator), so they
+    neither fire nor mislead and no `validate:` tuning is needed. The validation that DOES
+    run is `keyGeneratorIpFallback`, which rejects a custom key reading `req.ip` without
+    `ipKeyGenerator` — this one calls it, so it passes for the right reason.
+  - **An unbounded window before a bounded test is quadratic on hostile text.** Both
+    flagged regexes got a finite one: `scrapeFailureIsAbsentTab` uses `[^\n]{0,200}` and
+    `classifyYouTubeUrl`'s watch match `[^\n]{0,512}`. On the evil shape each rule names
+    ("many repetitions of the literal"), measured on node 24: 150 000 chars → 809 ms and
+    300 000 → 3 289 ms for the `tab` test (4.06x for 2x the text), 180 000 → 1 174.7 ms
+    and 360 000 → 4 626.0 ms for the `watch?` match (3.94x), against 6.4/12.6 ms and
+    15.6/30.4 ms bounded. The numbers 200 and 512 come from MEASURED data, not from what
+    the checker accepts: yt-dlp's widest gap between "does not have a" and "tab" is 25
+    characters (its multi-tab message `The channel does not have a videos, shorts, or
+    live tab`; single-tab forms are 6–13), and the widest `watch?`→`v=` gap in the 5 512
+    watch links across this box's 394 cached RSS files is 24 (`?is=…&v=`) — so 200/512 are
+    8x/21x headroom. A probe of alternatives flagged only the unbounded forms
+    (`[^\n]{0,80}`, a single `[^\n]`, and a `tab` test with no word boundary all cleared),
+    but an open class would let one scan a whole multi-megabyte line, so the number is a
+    semantic window, not a workaround.
+  - **`console.log(\`…${err.message}\`)`, never `console.log(\`…\`, err.message)`.**
+    CodeQL's `js/tainted-format-string` flags a format string whose content depends on
+    user-provided text, and treats `console.log(msg, arg)` as a format call (util.format)
+    in which the FIRST argument is the format. Folding the trailing argument into the
+    template removes the second argument, so the tainted text is data rather than the
+    format's carrier: probe-measured, a tainted template WITH a trailing argument flags, a
+    tainted template that is the only argument does not, and a literal string with the
+    tainted text as an argument does not. The scan flagged 3 sites (the three whose
+    template carried a `${videoId}`); the fix folded EVERY site of that shape in the file
+    — 14 — so nothing of the kind is left to flag on a later analysis. An AST pass over
+    the shipped source counts 195 `console.*`/`util.format` calls, exactly ONE with more
+    than one argument (`console.error('fillMissingMetadata failed:', err)` at line 2274)
+    and ZERO whose first argument is a template with further arguments.
+  A refusal is a RETRY signal for the frontend, not a loss: `classifyFailure` maps 429 to
+  `retryable` (with 408/5xx), so a watched/progress mark the limiter refuses stays in the
+  outbox and lands on its per-op backoff — the cap cannot silently discard a watched mark,
+  which is the one way a 429 could have made the app wrong rather than merely slow.
+  T2 §26 (10 assertions) drives the cap on the wire: request 401 of 400 is the one
+  refused, `Retry-After` + `RateLimit-*` ride the refusal, an exhausted member does not
+  throttle the next member of the same partition, a slug with no gate identity is its own
+  bucket, 8 spoofed XFF addresses do NOT escape an exhausted bucket, and all four flagged
+  handlers answer 429 INSTEAD of doing their work (the purge purged nothing, the grabby row
+  survived). §23 gained the three window cases. Harness accounting the mount makes
+  unavoidable: everything the earlier sections send is loopback with no slug header, so it
+  shares ONE ip-keyed bucket — 110 calls against a 400 cap, asserted with headroom so a
+  future section that adds probes shows up as a failure rather than as a 429 mid-suite.
+  T2 **284 assertions**, exit 0. CodeQL `javascript-queries` 2.5.2 (the pack behind these
+  alerts) run on the pre-fix tip `f4110ba` reports **9** results, on `0ba9e2b` **27**, and
+  on this tree **0**.
 - **Discovery calls are time-bounded; skip paths are logged**
   (2026-10-16): `safeExec(exe, args, context, timeoutMs?)` kills hung yt-dlp
   (120 s on `scrapeTab` + `fillMissingMetadata`). The harvest loop logs

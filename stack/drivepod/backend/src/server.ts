@@ -13,6 +13,7 @@ import path from 'path';
 import { spawn } from 'child_process';
 import https from 'https';
 import compression from 'compression';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import type { Request, Response, NextFunction } from 'express';
 
 // exec's maxBuffer, kept explicit so the group-kill runner below reproduces the
@@ -429,6 +430,97 @@ app.use(compression({
 app.use(cors());
 app.use(bodyParser.json());
 app.use(upload.single('cookies'));
+
+// === RATE LIMITING ===
+// Every route here is unauthenticated, and several do real work per request: a folder
+// sweep (DELETE /api/channels/:id, POST /api/purge-all), a remote call that waits 15 s
+// on GrabbyTube (DELETE /api/video/:id/grabby), an mp3 open + Range stream
+// (GET /api/stream/:id), and the DB behind every other verb. Without a cap any client
+// that can reach the port chooses how much disk, subprocess and database time to spend.
+//
+// 400/min per caller, measured against what real traffic costs here rather than picked:
+// one browser tab is ~12 requests/min (the 5 s always-on HEAD of /api/config, a 2 min
+// index poll, progress PATCHes while playing, the stream plus its HEAD probe and
+// per-second range reads while seeking), and the hub's own access log — 3 165 requests
+// over a 141-minute sample — peaked at 24/min for an ENTIRE partition, its busiest
+// single minute carrying 7 of the sample's 27 stream reads. So the cap is ~16x a
+// member's measured peak and ~33x the always-on probe, while a client hammered at
+// 500 req/s is capped instead of served. The window is 60 s because every
+// legitimate cadence here is seconds-scale; a bucket that never empties would throttle
+// playback rather than abuse.
+//
+// The key is WHO THE GATE SAID, not the socket. In the hub every request reaching a
+// partition's backend arrives from this container's own nginx, i.e. 127.0.0.1, so an
+// IP-keyed limiter would hand a whole partition ONE bucket: one throttled member would
+// freeze its siblings' playback, and the vault exporter's push plus the watchdog probe
+// would spend from the same purse as a human. `X-Partition-Slug` is a per-mount literal
+// nginx sets and `X-User` is written from the gate's own answer (a client-sent X-User is
+// overwritten), so a caller cannot claim someone else's bucket — or someone else's
+// progress file — by choosing a header. With no slug header (a direct loopback probe, an
+// exporter push) the key is the peer address, and IPv6 peers are collapsed to their /56
+// by `ipKeyGenerator` so a subscriber block shares one bucket instead of minting one per
+// address: that is the only unauthenticated way to grow the limiter's own store, and it
+// is bounded by the block, not by the client. Behind the STANDALONE container's own
+// nginx (`drivepod-ngnix`, which proxies /api/ from 127.0.0.1) every LAN client thus
+// shares one bucket of 400/min for the whole deployment — the conservative reading of a
+// peer address this process cannot see past its front, and ~30x a household tab. Naming
+// clients is the hub gate's job, so the hub's headers are what this reads.
+//
+// `trust proxy` stays at express's default `false` ON PURPOSE. X-Forwarded-For arrives
+// from both nginx layers, and the chain express would be told to trust is unbounded here:
+// the container's nginx appends whatever address its own peer sent, which is the VPS seen
+// through a WireGuard mesh, so a mesh peer can forge one entry per hop and, with
+// `trust proxy: true`, choose which client express believes. Reading only the gate's
+// headers makes a spoofed XFF inert: it never reaches the key. The two validations that
+// would otherwise nag about this shape (`ERR_ERL_PERMISSIVE_TRUST_PROXY`,
+// `ERR_ERL_UNEXPECTED_X_FORWARDED_FOR`) live inside express-rate-limit's OWN
+// keyGenerator, which `keyGenerator:` replaces — so they neither fire nor mislead here,
+// and no `validate:` tuning is needed. What DOES run is
+// `keyGeneratorIpFallback`, which rejects a custom key that reads `req.ip` without
+// `ipKeyGenerator`: the fallback branch here calls it. `max` is spelled `limit` (the
+// modern name; `max` is still accepted, but a deprecated option is a future surprise).
+const RATE_LIMIT_WINDOW_MS = 60_000;
+export const RATE_LIMIT_MAX = 400;
+
+/** The throttle key: the partition+member the gate named, else the peer address folded
+ *  to its IPv6 /56. Exported because the hub contract it reads (nginx overwriting
+ *  `X-User` from the gate's answer) lives in another repo, and a test must be able to
+ *  ask what one header is worth. */
+export function rateLimitKey(req: Request): string {
+  const slug = req.headers['x-partition-slug'];
+  if (typeof slug === 'string' && slug !== '') {
+    const user = req.headers['x-user'];
+    return ipKeyGenerator(`${slug}|${typeof user === 'string' ? user : ''}`);
+  }
+  return ipKeyGenerator(req.ip ?? '');
+}
+
+// Mounted on the /api prefix, which is what the rule accepts: the scan models
+// protection as the handler's middleware ancestry, and every one of the four handlers it
+// flagged lives under this prefix. It sits AFTER the body parsers on purpose — a request
+// that is going to be refused has already had its body read either way (measured: a
+// throttled POST answers 429 + JSON + Retry-After with the parsers first, and a body
+// over body-parser's limit answers 413 whichever order is configured), so consuming it
+// costs nothing and never leaves a client writing into a socket that was answered. The
+// order does buy one thing: with the parsers first an oversized body is refused by the
+// parser BEFORE the limiter sees the request — that 413 carries no `RateLimit-*` headers
+// — while with the limiter first the same 413 spends a slot (`ratelimit-remaining` drops
+// to 0 on it), so a client POSTing megabytes of garbage could not throttle itself out of
+// the app for a free minute.
+// /cache and the SPA stay unthrottled. Neither reaches this process through a front: the
+// hub's nginx serves `/{slug}/cache/` by `alias` and the bundle from its own root, and
+// `drivepod-ngnix` does the same for standalone. The express `/cache` mount below is what
+// a caller who reaches the port directly (a loopback probe, a WG peer) gets, and it stays
+// uncapped on purpose: static file serving with `maxAge`/`etag` is the cheap path, and the
+// expensive read — the mp3 Range stream — lives under /api, where the cap does apply.
+app.use('/api', rateLimit({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  limit: RATE_LIMIT_MAX,
+  keyGenerator: rateLimitKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests — slow down' }
+}));
 
 app.use('/cache', express.static(CACHE_DIR, {
   maxAge: '1d',
@@ -2030,13 +2122,26 @@ export function parseYtDlpPubDate(json: any): Date | undefined {
  * exits 1, and `--ignore-errors` cannot absorb it because it is raised for the tab
  * itself. `--break-on-reject` would stop a playlist mid-scan on one such error, so
  * the classification lives in the caller, not in the command line.
+ *
+ * The window is BOUNDED because the unbounded form is not free on hostile text. The
+ * input `js/polynomial-redos` names as its evil shape — "many repetitions of 'does not
+ * have a'" — scales QUADRATICALLY: the 150 000-character string (the literal repeated
+ * 10 000 times) took ~790 ms and the 300 000-character one (20 000 times) ~3.1 s — 4.0x
+ * for 2x the text — where the bounded form took ~6 ms and ~12 ms (median of 3 runs,
+ * node 24). 200 characters is 8x the WIDEST gap yt-dlp prints between "does not have a"
+ * and "tab": its multi-tab message (`_tab.py`, `The channel does not have a videos,
+ * shorts, or live tab`) is a 25-character gap, its single-tab forms 6–13 (`live` 6,
+ * `videos`/`shorts` 8, `streams` 9, `playlists` 11, `memberships` 13). A gap wider than
+ * the window is a sentence about something else, so the bound tightens the classifier as
+ * well as the worst case. `js/polynomial-redos` flags the unbounded form and clears on
+ * this one (probe-verified against the query pack that produced the alert).
  */
 export function scrapeFailureIsAbsentTab(err: unknown): boolean {
   const e = err as { stderr?: unknown; killed?: boolean };
   if (typeof e?.stderr !== 'string') return false;
   // A timeout/kill is never an absent tab, whatever the child printed on the way out.
   if (e.killed) return false;
-  return /does not have a[^\n]*\btab\b/i.test(e.stderr);
+  return /does not have a[^\n]{0,200}\btab\b/i.test(e.stderr);
 }
 
 async function scrapeTab(channelId: string, tab: string, maxDays: number, scrapeIgnore: boolean): Promise<any[]> {
@@ -2734,7 +2839,7 @@ async function updateIndexFile(): Promise<ProgressEntry[] | null> {
       JSON.stringify(progressList, null, 2), `progress.json (${progressList.length} items)`);
     return progressList;
   } catch (err: any) {
-    console.error(`❌ Failed to update playlist.json:`, err.message);
+    console.error(`❌ Failed to update playlist.json: ${err.message}`);
     // Nothing trustworthy to hand a caller that would mirror it per member.
     return null;
   }
@@ -2872,7 +2977,7 @@ export async function ignoreVideo(videoInfo: {
         await updateIndexFile();
         console.log(`🗑️ [ignoreVideo] Deleted cache folder for ignored video: ${videoId}`);
       } catch (err: any) {
-        console.warn(`⚠️ [ignoreVideo] Could not delete cache folder ${videoId}:`, err.message);
+        console.warn(`⚠️ [ignoreVideo] Could not delete cache folder ${videoId}: ${err.message}`);
       }
     }
 
@@ -2885,7 +2990,7 @@ export async function ignoreVideo(videoInfo: {
     await updateIndexFile();
     
   } catch (err: any) {
-    console.error(`❌ [ignoreVideo] Failed to ignore ${videoId}:`, err.message);
+    console.error(`❌ [ignoreVideo] Failed to ignore ${videoId}: ${err.message}`);
   }
 }
 
@@ -3227,7 +3332,7 @@ export async function harvestAndPurge() {
             }
 
           } catch (err: any) {
-            console.error(`   ❌ Error processing channel ${currentChannel.title}:`, err.message);
+            console.error(`   ❌ Error processing channel ${currentChannel.title}: ${err.message}`);
           } finally {
             harvestStatus.activeItems = harvestStatus.activeItems.filter(i => i.channelId !== currentChannel.channelId);
             harvestStatus.channelsProcessed++;
@@ -3252,7 +3357,7 @@ export async function harvestAndPurge() {
     try {
       await distributeGrabbyItems();
     } catch (err: any) {
-      console.error(`🚨 [ShuffleBag] Error distributing grabby items:`, err.message);
+      console.error(`🚨 [ShuffleBag] Error distributing grabby items: ${err.message}`);
     }
 
     // === AUTO-PURGE (skip grabby items) ===
@@ -3276,7 +3381,7 @@ export async function harvestAndPurge() {
       console.log(`🧹 Cleared currentVideoId because it was auto-purged`);
     }
   } catch (err: any) {
-    console.error(`🚨 Unexpected error in harvest:`, err.message);
+    console.error(`🚨 Unexpected error in harvest: ${err.message}`);
   } finally {
     await deleteTempCookiesFile();
 
@@ -3542,7 +3647,7 @@ app.delete('/api/channels/:channelId', async (req, res) => {
     });
 
   } catch (e: any) {
-    console.error(`❌ Failed to delete channel ${channelId}:`, e.message);
+    console.error(`❌ Failed to delete channel ${channelId}: ${e.message}`);
     res.status(500).json({
       success: false,
       error: e.message
@@ -3573,7 +3678,16 @@ function classifyYouTubeUrl(input: string): ParsedImportItem | null {
   }
 
   // Video URL: youtube.com/watch?v=VIDEO_ID
-  const watchMatch = trimmed.match(/youtube\.com\/watch\?.*v=([A-Za-z0-9_-]{11})/);
+  // The window is bounded because an unbounded one over user-supplied text is what
+  // `js/polynomial-redos` flags, and it is measurably quadratic on the input that rule
+  // names ("many repetitions of 'youtube.com/watch?'"): the 180 000-character string
+  // (the literal repeated 10 000 times) took ~1.1 s and the 360 000-character one (20 000
+  // times) ~4.5 s — 4.0x for 2x the text — where `[^\n]{0,512}` took ~16 ms and ~32 ms
+  // (median of 3 runs, node 24). 512 characters is 21x the longest `watch?`→`v=` gap in
+  // this deployment's own data: the widest gap in the 5 512 watch links found across its
+  // 394 cached RSS files is 24 characters (`?is=…&v=`). A query carrying more than 512
+  // characters before its `v=` is not a watch URL anyone pasted.
+  const watchMatch = trimmed.match(/youtube\.com\/watch\?[^\n]{0,512}v=([A-Za-z0-9_-]{11})/);
   if (watchMatch) {
     return { type: 'video', videoId: watchMatch[1], originalInput: trimmed };
   }
@@ -3728,7 +3842,7 @@ async function getChannelFromVideo(videoId: string): Promise<{ channelId: string
       videoTitle: info.title || 'Untitled'
     };
   } catch (err: any) {
-    console.error(`Failed to get channel info for video ${videoId}:`, err.message);
+    console.error(`Failed to get channel info for video ${videoId}: ${err.message}`);
     return null;
   }
 }
@@ -4056,7 +4170,7 @@ app.patch('/api/video/:videoId/progress', async (req, res) => {
     if (progressList) writeMemberProgress(req.headers['x-user'], progressList);
     res.json({ success: true });
   } catch (e: any) {
-    console.error(`❌ Failed to save progress for ${videoId}:`, e.message);
+    console.error(`❌ Failed to save progress for ${videoId}: ${e.message}`);
     res.status(500).json({ success: false, error: e.message });
   }
 });
@@ -4078,7 +4192,7 @@ app.post('/api/video/:videoId/watched', async (req, res) => {
     await updateIndexFile();
     res.json({ success: true });
   } catch (e: any) {
-    console.error(`❌ Failed to mark watched:`, e.message);
+    console.error(`❌ Failed to mark watched: ${e.message}`);
     res.status(500).json({ success: false, error: e.message });
   }
 });
@@ -4102,7 +4216,7 @@ app.patch('/api/video/:videoId/watched', async (req, res) => {
     await updateIndexFile();
     res.json({ success: true });
   } catch (e: any) {
-    console.error(`❌ Failed to toggle watched:`, e.message);
+    console.error(`❌ Failed to toggle watched: ${e.message}`);
     res.status(500).json({ success: false, error: e.message });
   }
 });
@@ -4218,7 +4332,7 @@ app.delete('/api/video/:videoId/grabby', async (req, res) => {
       return res.status(502).json({ success: false, error: `GrabbyTube delete failed (HTTP ${r.status}) — nothing was deleted` });
     }
   } catch (e: any) {
-    console.error(`❌ [GRABBY-DELETE] GrabbyTube unreachable for ${videoId}:`, e.message);
+    console.error(`❌ [GRABBY-DELETE] GrabbyTube unreachable for ${videoId}: ${e.message}`);
     return res.status(502).json({ success: false, error: 'GrabbyTube unreachable — nothing was deleted' });
   }
 
@@ -4253,13 +4367,15 @@ app.get('/api/stream/:videoId', async (req, res) => {
 // its cleanup keys on the sidecar marker, and distribute can only ever place a
 // candidate that the authored index lists.)
 revertForeignGrabbyRows()
-  .catch((err: unknown) => console.error(`❌ [GrabbyMix] Startup revert failed:`, err instanceof Error ? err.message : err))
+  .catch((err: unknown) =>
+    console.error(`❌ [GrabbyMix] Startup revert failed: ${err instanceof Error ? err.message : err}`))
   .then(() => initShuffleBag())
   .then(() => {
     console.log(`🎵 [ShuffleBag] Startup init complete`);
     return backfillGrabbyArtistChannels();
   })
-  .catch((err: unknown) => console.error(`❌ [GrabbyArtists] Startup backfill failed:`, err instanceof Error ? err.message : err));
+  .catch((err: unknown) =>
+    console.error(`❌ [GrabbyArtists] Startup backfill failed: ${err instanceof Error ? err.message : err}`));
 
 cron.schedule('*/5 * * * *', harvestAndPurge);
 harvestAndPurge();
