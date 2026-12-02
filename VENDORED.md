@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `8930c31a3ed8f3b1790af683a98e2bea78c123db` (2026-12-02) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `1a4d4a2779a0445bf91fa933355901c6561783bf` (2026-12-02) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -41,7 +41,58 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ 8930c31
+## `stack/drivepod/` — DrivePod @ 1a4d4a2
+
+> **2026-12-02 re-vendor (`8930c31a3e` → `1a4d4a2779`): the six dependabot PRs, and the two
+> build changes they need.** Upstream landed PRs #9/#14/#10/#13/#12/#11 (express 5.3.0 +
+> @types/express 5.0.6, body-parser 2.4.0, multer 2.5.0, compression 1.8.2, qs 6.16.2,
+> proxy-addr 2.0.8, @types/node 26.6.11, **typescript 7.0.2**, **tailwindcss 4.3.5**), each as its
+> own merge commit, plus two adaptation commits the merges cannot carry themselves: `fbc709f`
+> (`moduleResolution: "node"` was REMOVED in TS 7, and `ts-node` 10.9.2 cannot run on TS 7 at
+> all → `tsx`) and `1a4d4a2` (Tailwind 4 moved its PostCSS plugin out of `tailwindcss`, so the
+> config became `postcss.config.json` + `@import 'tailwindcss'` and `tailwind.config.js` died).
+> Each PR merge was committed alone first, so the merge commits stay dependabot's own and the
+> fixes are separately attributable; the pair `e2f4be4` + `1a4d4a2` is the tailwind change (the
+> bump alone fails the build — both halves are recorded with their measurements in those bodies).
+>
+> **Nothing needed merging.** The range moves 10 paths, and EVERY one is a file the hub vendors as
+> a byte copy: `README.md` `b4e9ca28…`, `backend/package.json` `8dd688b1…`,
+> `backend/package-lock.json` `a74a59e6…`, `backend/tsconfig.json` `efec917d…`,
+> `frontend/package.json` `b854db96…`, `frontend/package-lock.json` `a1e2b972…`,
+> `frontend/src/styles.css` `d17879c8…`, the new `frontend/postcss.config.json` `6e4364ec…`, and
+> the two deletions (`frontend/postcss.config.js`, `frontend/tailwind.config.js`). Install = eight
+> `git show <pin>:<path>` writes + two `git rm` + one new file; `git hash-object` equals
+> `git rev-parse <pin>:<path>` for all eight. The two hub-PATCHED files have **identical upstream
+> blobs at both pins** — `backend/src/server.ts` `1da98ef1…`, `frontend/src/app/app.component.ts`
+> `d8e1919f…` — so the vendored-vs-pin diff input is identical on both sides and the patch set is
+> unchanged by construction (`server.ts` 116 hub lines `22cee86a…` over 11 upstream `08b00b15…`,
+> `app.component.ts` 23 `b9722d3b…` over 9 `fbb0c9c8…`); `AGENTS.md`, `ARCHITECTURE.md`,
+> `INTELLIGENCE.md`, `SECURITY.md` and `tests/pure-logic.test.mjs` are unchanged upstream too.
+>
+> **Rebuild owed for BOTH halves**: `COPY stack/drivepod/frontend/package*.json` + `COPY
+> stack/drivepod/frontend/` feed `frontend-builder` (new tailwind dependency, new config file,
+> rewritten global stylesheet), and `COPY stack/drivepod/backend/package*.json` + `COPY
+> stack/drivepod/backend/` feed `drivepod-build` (new deps + the TS 7 compiler reading the new
+> tsconfig). The backend's emitted `dist/server.js` is **byte-identical** under TS 5.9.3 and TS
+> 7.0.2 (`203 199 B`, sha256 `09172569…`) — verified in `node:20-bookworm-slim` and
+> `node:22-bookworm-slim` from the committed lock — so the compiler bump moves no shipped bytes.
+>
+> **Tailwind 4 verified by coverage, not by version.** Both trees built exactly as
+> `frontend-builder` does (`node:22-bookworm-slim`, `npm ci` + `npm run build
+> --configuration=production`), then compared the emitted stylesheet's CLASS SET: tailwind 3.4.19
+> → `styles-FRY6MBTS.css` 15 167 B / 166 distinct class selectors; 4.3.5 → `styles-QBAXQTJF.css`
+> 20 900 B / **166 selectors, the sorted lists byte-identical** (`cmp` clean, 0 missing, 0 added),
+> and `main-K2QBZI3I.js` identical in both. The 5.7 kB growth is v4's own modern output, not
+> extra rules: counting both bundles, `@property` 0 → 34 (registered theme custom properties),
+> `@layer` 0 → 6 (the cascade layers v4 emits around its own output), `@supports` 0 → 8,
+> `var(--)` references 72 → 189, while the total declaration count goes 159 → 155 and
+> `@keyframes` stays 2. Same utilities, more machinery around them.
+
+> **Verified in the rebuilt image + recreated container:** the vendored `postcss.config.json` /
+> `styles.css` / both manifests hash equal to the pin inside `listen-hub:latest`; the gateway serves
+> the freshly built bundle ROOT-anchored, byte-identical to the in-image `/var/www/drivepod` copy;
+> platform suite 0-fail; harvest round clean; WG handshake fresh; public shapes unchanged.
+>
 > **2026-12-02 re-vendor (`f4110bace1` → `8930c31a3e`): the /api limiter, two bounded
 > regexes, folded format strings.** One upstream commit (`fix(security): cap the /api
 > surface…`) closed the last 9 Code Scanning warnings: `app.use('/api', rateLimit(…))`

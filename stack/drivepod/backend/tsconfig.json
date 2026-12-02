@@ -1,15 +1,14 @@
+// moduleResolution is deliberately unset: `node` (a.k.a. node10) was REMOVED in
+// TypeScript 7, and with `module: commonjs` it is the default anyway — spelling it
+// out only pins a name the next major can reject.
 {
   "compilerOptions": {
     "target": "ES2022",
     "module": "commonjs",
-    "moduleResolution": "node",
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "outDir": "./dist",
     "rootDir": "./src"
-  },
-  "ts-node": {
-    "esm": false
   }
 }

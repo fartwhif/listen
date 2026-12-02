@@ -146,8 +146,11 @@ npx prisma db push       # Creates/updates the SQLite database (data/database.db
 ```bash
 cd backend
 
-# Install ts-node (if not already installed)
-npm install ts-node
+# tsx is already a devDependency; it runs TypeScript sources directly under
+# esbuild's transform (node's own `--experimental-transform-types` cannot do
+# this file: it reads `src/server.ts` as ESM and then fails to take named
+# exports from the CommonJS `@prisma/client`).
+npm install
 ```
 
 Create `ecosystem.config.js` in the `backend` folder:
@@ -156,8 +159,8 @@ module.exports = {
   apps: [{
     name: 'drivepod-backend',
     script: 'server.ts',
-    interpreter: './node_modules/.bin/ts-node',
-    interpreter_args: '--transpile-only',
+    interpreter: './node_modules/.bin/tsx',
+    interpreter_args: '',
     cwd: '.',
     instances: 1,
     autorestart: true,
@@ -229,7 +232,7 @@ After deployment, open **http://hostname-or-ip-address** (or your server's IP).
 
 ## 📱 Running the App (Development)
 
-1. Start backend (PM2 or `npx ts-node server.ts`)
+1. Start backend (PM2, or `cd backend && npm run dev`)
 2. In another terminal:
    ```bash
    cd frontend
