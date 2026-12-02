@@ -285,8 +285,8 @@ Two sources, one precedence (`effectiveCookiesFile()`):
    `POST /api/cookies` or pasted via `POST /api/config`) for the duration of a
    harvest, then deleted in `finally`.
 
-The DB `cookies` value is also what `getBaseYtDlpCommand()` reads, but the file
-precedence above is what actually gets passed to yt-dlp.
+The DB `cookies` value is also what `ytDlpBaseArgs()` reads (as `--cookies <the
+effective file>`), but the file precedence above is what actually gets passed to yt-dlp.
 
 **Liveness beside the jar — `COOKIE_SESSION_STATE`.** The vault publishes
 `session-state.json` (`{state: "up"|"down", ts: <epoch s>, ua}`) next to the jar
@@ -308,13 +308,19 @@ over a disagreeing mount).
 
 ### 5.4 yt-dlp command construction
 
-`getBaseYtDlpCommand()` (single source of truth for every yt-dlp invocation):
+`ytDlpBaseArgs()` (single source of truth for every yt-dlp invocation) returns the flag
+vector as a `string[]` WITHOUT the executable: each caller passes `YTDLP_EXECUTABLE`
+(`DRIVEPOD_YTDLP`, else plain `yt-dlp`) as the program to `spawn`, so no shell ever parses
+one of these words or a URL, and the hub can point the executable at its own concurrency
+gate wrapper. Nothing here is quoted — quoting is a shell concept this code path no longer
+has:
 
 ```
-yt-dlp --no-progress
+[YTDLP_EXECUTABLE]
+  --no-progress
   --remote-components ejs:github                      # Deno-based JS challenge solving
   --extractor-args youtube:player_client=mweb          # mweb client (not `web`)
-  --extractor-args youtubepot-bgutilhttp:base_url=http://drivepod-bgutil:4416
+  --extractor-args youtubepot-bgutilhttp:base_url=<DRIVEPOD_BGUTIL_URL, default the compose service>
   --min-sleep-interval 5 --max-sleep-interval 15
   --user-agent "<config userAgent>"
   [--cookies "<effective file>"]
@@ -334,7 +340,7 @@ video-only signed URLs but serves combined video+audio (≤360p mp4) fine.
 `bestaudio` 403'd on every download. The small mp4 is downloaded and audio is
 extracted by ffmpeg. Full diagnosis in `INTELLIGENCE.md`. Watch item: if
 combined streams ever start 403'ing, a residential proxy is the fix
-(`--proxy` in `getBaseYtDlpCommand()`).
+(`--proxy` in `ytDlpBaseArgs()`).
 
 ### 5.5 Download & transcode pipeline (`downloadAndProcessVideo`)
 
@@ -350,7 +356,12 @@ For one video, into `cache/<videoId>/`:
 6. ffmpeg → MP3: `libmp3lame`, `-ar 24000`, `-b:a <bitrate>k`,
    `-id3v2_version 3`, embedded cover art (`mjpeg`, `attached_pic`),
    `-ac 1` when mono.
-7. `vbrfix -always` → CBR (seekable, player-friendly).
+7. `vbrfix -always` → CBR (seekable, player-friendly); its output lands on
+   `<id>.mp3.vbrfix.tmp` and `fs.renameSync` publishes it. The old one line
+   `vbrfix … && mv -f …` is two steps because no shell parses this path any more,
+   and a rename inside one directory is what `mv -f` did anyway — atomic, and it
+   cannot cross a device boundary. A failed vbrfix still means no publish: the
+   await rejects before the rename runs.
 8. `validateMp3File()` — post-transcode integrity gate: zero-run scan
    (any run >256KB of consecutive 0x00 = a hole), head check (ID3 tag or
    frame sync at byte 0), Xing/Info header presence (ffprobe's
@@ -1534,7 +1545,7 @@ Repo is normalized to **LF** (commit `2e7c3de`; `.gitattributes`
 | Playlist order changes between refreshes with no state change | missing `videoId asc` tiebreaker in `updateIndexFile` (fixed; verify in dist) |
 | Queue renders empty | index.json not `application/json` (nosniff kills `.json()`), or fetch failing → check the nginx exact-match block + `backendOnline` |
 | `Only images are available` / format 403 on downloads | bgutil sidecar off the `shared` network → `docker network connect shared drivepod-bgutil`; or PO-token/cookie issue (INTELLIGENCE.md triage) |
-| Every download 403 (audio-only) | datacenter format-403 → ensure the combined-stream `-f` filter is in `getBaseYtDlpCommand` |
+| Every download 403 (audio-only) | datacenter format-403 → ensure the combined-stream `-f` filter is in `ytDlpBaseArgs` |
 | Import stores URLs as channel IDs | stale container (old `classifyYouTubeUrl` fallback) → rebuild |
 | Harvest and import stomp on each other | the `isHarvesting`/`isImporting` pair — never remove one without the other |
 | Grabby items wiped by a purge | any new delete path missing `isGrabby:false` (skill's safety rule) |
@@ -1590,7 +1601,7 @@ headers), and the always-on probe must send it too.
 9. **Single writer per file**: GrabbyTube writes `grabby-index.json` +
    grabby folders' canonical state; DrivePod writes `index.json` +
    `shufflebag.json`. The remote-first fail-closed delete keeps that intact.
-10. **yt-dlp flags live only in `getBaseYtDlpCommand()`** (plus the download
+10. **yt-dlp flags live only in `ytDlpBaseArgs()`** (plus the download
     extras) — keep it the single source when matching GrabbyTube.
 11. **`publishedAt` is pinned to the DB in `index.json`** for every item —
     per-item JSON wins for everything else, never for ordering.

@@ -395,7 +395,7 @@
   section 17 locks the seed set-aside and the un-watch re-admit guards.
 - **Downloads run under a STALL watchdog, never a wall-clock cap**
   (2026-11-05): `downloadAndProcessVideo` uses
-  `safeExecWithStallWatchdog(cmd, context, videoDir, opts)`. While the child
+  `safeExecWithStallWatchdog(exe, args, context, videoDir, opts)`. While the child
   runs it sums EVERY `.part` under `videoDir` **recursively**
   (`measurePartBytesRecursive`) every `POLL_INTERVAL_MS` (30 s) — recursive
   matters: a top-level-only scan reads 0 for yt-dlp's nested `{id}/ layout and
@@ -445,8 +445,9 @@
   (section 14 uses fake yt-dlp/ffmpeg/ffprobe/vbrfix on PATH plus a canned
   8192-byte file whose Xing header claims its own exact size, so the REAL
   `validateMp3File` accepts it and the success path really clears the breaker).
-  CAUTION: `spawn('/bin/sh','-c',cmd)` must stay INSIDE `runOnce` — hoisting it
-  makes the "retry" reuse a dead child (invocations=1) and the ban never fires.
+  CAUTION: the `spawn(exe, args, {detached:true})` call must stay INSIDE `runOnce` —
+  hoisting it makes the "retry" reuse a dead child (invocations=1) and the ban never
+  fires. `runOnce` spawns ARGV, never `/bin/sh -c "<line>"` (see the ARGV bullet).
   It spawns `detached: true` and kills `-child.pid` (the GROUP): in the hub every
   yt-dlp runs behind the concurrency gate wrapper, which holds the slot token on an
   fd the child inherits, so a single-child kill left the wrapper — and the token —
@@ -455,8 +456,75 @@
   descendant. Never reintroduce an unbounded download exec. Note the image's Node
   20.20.2 is a stripped build WITHOUT `Promise.withResolvers` — use the plain
   `new Promise(executor)` form there.
+- **Commands are ARGV, file paths are CONTAINED, route ids are whitelisted**
+  (2026-12-01, the Code Scanning fix: 9 `js/path-injection`, 2
+  `js/command-line-injection`, 1 `js/request-forgery`, all severity `error`).
+  Every command used to be a string through `safeExec` → `spawn('/bin/sh','-c',cmd)`,
+  so a value with a `$`, a `;` or a quote WAS shell syntax, and a URL segment flowed
+  unguarded into four file sinks (a cache folder, its sidecar, an RSS cache file, the
+  index/shufflebag lookup) plus a GrabbyTube fetch URL. Three rules, each verified
+  against a local CodeQL run (`codeql/javascript-queries` 2.5.2, the pack that
+  produced the alerts) rather than assumed:
+  - **argv, not shell quoting.** Full POSIX single-quote escaping of a value inside a
+    shell line does NOT clear `js/command-line-injection` (measured: a probe that
+    escaped correctly was still flagged); a whitelist TEST on the value does, and so
+    does `spawn(exe, args)`. `runInOwnGroup`/`safeExec`/`safeExecWithStallWatchdog`
+    now take `(exe, args)` and spawn argv, which removes the shell structurally.
+    `getBaseYtDlpCommand()` became `ytDlpBaseArgs(): string[]` (no quoting, no
+    executable) and every caller passes `YTDLP_EXECUTABLE` = `DRIVEPOD_YTDLP ||
+    'yt-dlp'`: a single word the hub points at its concurrency-gate wrapper, and the
+    program name may come from the environment because argv never parses it (a shell
+    line with an env-derived name WAS a separate finding,
+    `js/shell-command-injection-from-environment`, now gone). ffmpeg's `&&` chain
+    became two awaits; `vbrfix … && mv -f …` became `vbrfix` then `fs.renameSync`
+    (same directory, so atomic — `mv -f` in the same dir is a rename anyway). A
+    `2>/dev/null | head -1` pipe became JS first-line truncation of `stdout`.
+  - **Containment, not a test.** A regex/`includes` test on a segment does NOT clear
+    `js/path-injection`, and neither does `path.normalize` or a charset `replace()`
+    (all measured). The shape the rule accepts is the JOINED path checked against its
+    directory: `under(dir, ...segments)` returns `path.join(dir, ...)` only when it
+    starts with `dir + path.sep`, else `null`, and it holds even when `dir` itself is
+    env-derived (tainted) — which matters, since `CACHE_DIR` comes from the
+    environment. Callers must handle `null` (a 400, or "no file"); `tame()` does the
+    other half by dropping `.`/`..`/empty components, and it is IDENTITY on every path
+    this deployment has ever stored (audited: 1 660 DB `audioPath`s, all 694 index
+    entries, 311 183 `videoId`s — zero `..`, all inside CACHE_DIR).
+    `resolveGrabbyAudioPath()` is the case to copy: it now re-roots any stored path
+    under CACHE_DIR — a live absolute path from THIS host keeps working (prefix
+    stripped, same file), a stale one from another host either names this host's
+    layout or is refused, and a `${CACHE_DIR}/../../etc/x` can no longer escape at
+    open time (`..` is resolved by the kernel, not by `join`). The fallback ORDER is
+    unchanged: live literal, then canonical `{id}/{id}.mp3`, else the literal (`''` =
+    nothing exists, which every caller already treated a bogus path as).
+  - **Whitelist at the route head.** `isIdSegment()` tests the segment before it is
+    used, which IS what the command-injection and request-forgery rules accept for a
+    value that goes into an argv word or an interpolated URL. The pattern is
+    `[A-Za-z0-9_-]{1,128}` — the union of what a videoId (`{11}`) and a channelId have
+    ever been here: a real channel id (`UC` + 22 of the same class) or a per-artist
+    placeholder (`'UCGrabbyTube' + base64url(artist)`, which stays inside the class
+    because base64url adds only `-` and `_`). Measured against the live DB before
+    shipping: 1 004 channel ids, longest 79, NONE containing a space (an artist name
+    with spaces never becomes a raw id — it goes through base64url), and 0 rejects.
+    `/`, `.` and `%` are excluded outright, so a passing segment can never be `..`, a
+    path, or a query. Applied to every id-taking route
+    (video progress/watched/protect/grabby/stream, channel active/duration/POST/DELETE)
+    with 400 + a body the UI can surface. Note Express normalizes bare `.`/`..` out of
+    the REQUEST path before routing (they answer 404 without reaching a handler —
+    measured), so the guard's job is everything else: `%2f`-encoded slashes, `%2e%2e`
+    tails, absolute paths, `$(…)`, backticks, `;`, and over-long ids all DO reach the
+    handler and DO get the 400.
+  T2 §25 locks all three from the wire: 72 malformed ids (8 shapes × 9 routes) answer
+  400 and the 18 bare-`.`/`..` probes answer 404 from the router; a real UC channel id
+  and a real 11-char video id still toggle, save progress, stream and delete; 7
+  traversal-shaped stored paths never name a file outside CACHE_DIR; and a launch with
+  `$(touch zzz)` / backticks / quotes in its argv arrives byte-for-byte as text with
+  nothing created on disk.
+  T2 **271 assertions**, exit 0; CodeQL on the fixed tree: 0 error-severity findings
+  and no new rule class (the 9 that remain were all already there as warnings).
+  `DRIVEPOD_YTDLP` is documented in `.env.example`; unset is plain `yt-dlp`, which is
+  exactly what the standalone container does.
 - **Discovery calls are time-bounded; skip paths are logged**
-  (2026-10-16): `safeExec(cmd, context, timeoutMs?)` kills hung yt-dlp
+  (2026-10-16): `safeExec(exe, args, context, timeoutMs?)` kills hung yt-dlp
   (120 s on `scrapeTab` + `fillMissingMetadata`). The harvest loop logs
   `⏭️ [videoId] Incomplete metadata (…) — will retry next cycle` and
   `⏭️ [videoId] VODFuture — not downloadable yet, will retry next cycle`

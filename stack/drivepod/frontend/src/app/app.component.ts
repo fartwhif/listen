@@ -156,7 +156,7 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
    // SKIP MARKS WATCHED: treat skip-next as if the track finished playing
    skipMarksWatched = signal(false);
 
-  private readonly APP_VERSION = '1.19.0';   // ← bumped for the shipped settings defaults (settings-defaults.ts mirrors CONFIG_DEFAULTS)
+  private readonly APP_VERSION = '1.20.0';   // ← bumped for the channel add/delete error reporting (settings defaults still mirror CONFIG_DEFAULTS)
 
   activeTab = signal<'queue' | 'harvest' | 'settings' | 'import' | 'protected' | 'watched'>('queue');
   protectedPlaylist = signal<Video[]>([]);
@@ -2397,12 +2397,23 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
 
+  // The backend shape-checks both ids before it will act on one (a channelId names
+  // an RSS cache file, a videoId a cache folder), so a mistyped id answers 400 with
+  // a reason instead of silently creating a channel that can never be fetched. The
+  // handler pattern is the one the consume/delete path already uses: the server's
+  // own message first, so "Bad channel id" is what the user reads.
   addChannel(channelId: string, title: string) {
-    this.http.post(`${this.apiUrl}/channels`, { channelId, title }).subscribe(() => this.loadChannels());
+    this.http.post(`${this.apiUrl}/channels`, { channelId, title }).subscribe({
+      next: () => this.loadChannels(),
+      error: (err: HttpErrorResponse) => alert(err.error?.error || err.message || 'Add channel failed')
+    });
   }
 
   deleteChannel(channelId: string) {
-    this.http.delete(`${this.apiUrl}/channels/${channelId}`).subscribe(() => this.loadChannels());
+    this.http.delete(`${this.apiUrl}/channels/${channelId}`).subscribe({
+      next: () => this.loadChannels(),
+      error: (err: HttpErrorResponse) => alert(err.error?.error || err.message || 'Delete channel failed')
+    });
   }
 
   toggleChannelActive(channelId: string, active: boolean) {

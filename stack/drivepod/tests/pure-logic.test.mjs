@@ -487,11 +487,14 @@ esac
     }
   };
   const invocations = f => parseInt(fs.readFileSync(f, 'utf-8').trim(), 10);
-  const cmd = (id, dir) => `yt-dlp --output "${dir}/%(id)s.%(ext)s" "https://www.youtube.com/watch?v=${id}"`;
+  // The runner takes (exe, args), so this returns BOTH: the shim below still
+  // finds `--output <dir>/%(id)s.%(ext)s` followed by the URL, exactly the argv a
+  // real download carries — and no quoting is left anywhere in it.
+  const cmd = (id, dir) => ['yt-dlp', ['--output', `${dir}/%(id)s.%(ext)s`, `https://www.youtube.com/watch?v=${id}`]];
 
   // (a) clean exit — watchdog passes stdout through untouched
   const okRes = await timed(server.safeExecWithStallWatchdog(
-    'echo done', 't-normal', shimDir, { stallWindowMs: win, pollMs: poll }));
+    'echo', ['done'], 't-normal', shimDir, { stallWindowMs: win, pollMs: poll }));
   t('watchdog returns stdout on a clean exit', okRes.stdout.trim() === 'done');
 
   // (b) an unrelated non-zero exit must throw WITHOUT stalledTwice (no ban)
@@ -499,7 +502,7 @@ esac
   let plainErr = null;
   try {
     await withShim('plainfail', path.join(shimDir, 'pf.txt'), () =>
-      timed(server.safeExecWithStallWatchdog(cmd('stub', stubDir), 't-plain', stubDir, { stallWindowMs: win, pollMs: poll })));
+      timed(server.safeExecWithStallWatchdog(...cmd('stub', stubDir), 't-plain', stubDir, { stallWindowMs: win, pollMs: poll })));
   } catch (e) { plainErr = e; }
   t('an unrelated command failure never carries stalledTwice',
     !!plainErr && plainErr.stalledTwice === undefined, `err=${plainErr ? plainErr.message : 'no throw'}`);
@@ -509,7 +512,7 @@ esac
   const recovCounter = path.join(shimDir, 'recov.txt');
   let recovErr = null;
   await withShim('recover', recovCounter, () =>
-    timed(server.safeExecWithStallWatchdog(cmd('recov', recovDir), 't-recover', recovDir, { stallWindowMs: win, pollMs: poll }))
+    timed(server.safeExecWithStallWatchdog(...cmd('recov', recovDir), 't-recover', recovDir, { stallWindowMs: win, pollMs: poll }))
       .catch(e => { recovErr = e; }));
   t('a single freeze is rescued by the retry (2 invocations, no throw)',
     recovErr === null && invocations(recovCounter) === 2,
@@ -520,7 +523,7 @@ esac
   const frzCounter = path.join(shimDir, 'frz.txt');
   let frzErr = null;
   await withShim('freeze', frzCounter, () =>
-    timed(server.safeExecWithStallWatchdog(cmd('frz', frzDir), 't-freeze', frzDir, { stallWindowMs: win, pollMs: poll }))
+    timed(server.safeExecWithStallWatchdog(...cmd('frz', frzDir), 't-freeze', frzDir, { stallWindowMs: win, pollMs: poll }))
       .catch(e => { frzErr = e; }));
   t('two freezes throw with stalledTwice set (the ban trigger)',
     !!frzErr && frzErr.stalledTwice === true, `err=${frzErr ? frzErr.message : 'no throw'}`);
@@ -536,7 +539,7 @@ esac
   const nwCounter = path.join(shimDir, 'nw.txt');
   let nwErr = null;
   await withShim('nowrite', nwCounter, () =>
-    timed(server.safeExecWithStallWatchdog(cmd('nw', nwDir), 't-nowrite', nwDir,
+    timed(server.safeExecWithStallWatchdog(...cmd('nw', nwDir), 't-nowrite', nwDir,
       { stallWindowMs: win, pollMs: poll, startupAllowanceMs: 300 }))
       .catch(e => { nwErr = e; }));
   t('a child that never writes a .part IS a stall: killed, retried, then the ban trigger',
@@ -550,7 +553,7 @@ esac
   let slowErr = null;
   try {
     await withShim('nowriteok', slCounter, () =>
-      timed(server.safeExecWithStallWatchdog(cmd('sl', slDir), 't-slow', slDir,
+      timed(server.safeExecWithStallWatchdog(...cmd('sl', slDir), 't-slow', slDir,
         { stallWindowMs: 200, pollMs: 100, startupAllowanceMs: 15_000 })));
   } catch (e) { slowErr = e; }
   t('a download that starts after the stall window but inside its allowance is NOT stalled',
@@ -565,7 +568,7 @@ esac
   const orCounter = path.join(shimDir, 'or.txt');
   let orErr = null;
   await withShim('orphan', orCounter, () =>
-    timed(server.safeExecWithStallWatchdog(cmd('or', orDir), 't-orphan', orDir, { stallWindowMs: win, pollMs: poll }))
+    timed(server.safeExecWithStallWatchdog(...cmd('or', orDir), 't-orphan', orDir, { stallWindowMs: win, pollMs: poll }))
       .catch(e => { orErr = e; }));
   const orphanPid = parseInt(fs.readdirSync(shimDir).find(f => f.startsWith('or.txt.gpid.')).trim(), 10);
   const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -1883,14 +1886,25 @@ exit 0`);
   fs.mkdirSync(dir22, { recursive: true });
   const marker22 = path.join(dir22, 'pids');
   // Spawns a background sleep (a descendant in the same process group), records
-  // its pid, then wedges in the foreground — the gate wrapper's shape.
+  // its pid, then wedges in the foreground — the gate wrapper's shape. The marker
+  // path arrives as $1: the runner hands over argv, so there is no shell left to
+  // prefix an assignment to.
   fs.writeFileSync(path.join(dir22, 'wedge.sh'), `#!/bin/sh
-sleep 3600 & echo $! > "$MARKER.gpid"
+sleep 3600 & echo $! > "$1.gpid"
 exec sleep 3600
 `);
   fs.chmodSync(path.join(dir22, 'wedge.sh'), 0o755);
+  // Every launch is (exe, args) — nothing here is a shell line any more, because
+  // the production runner has no shell branch that could parse one. A caller that
+  // WANTS a shell says so by naming /bin/sh itself.
+  const sh = (name, body) => {
+    const f = path.join(dir22, name);
+    fs.writeFileSync(f, `#!/bin/sh\n${body}\n`);
+    fs.chmodSync(f, 0o755);
+    return ['/bin/sh', [f]];
+  };
 
-  const r22 = await server.runInOwnGroup(`MARKER="${marker22}" sh "${dir22}/wedge.sh"`, 500);
+  const r22 = await server.runInOwnGroup('/bin/sh', [path.join(dir22, 'wedge.sh'), marker22], 500);
   const descPid = parseInt(fs.readFileSync(`${marker22}.gpid`, 'utf-8').trim(), 10);
   const descGone = await waitGone22(descPid);
   t('deadline reports timedOut (so safeExec still yields err.killed)',
@@ -1898,12 +1912,12 @@ exec sleep 3600
   t('the deadline reaps the DESCENDANT too — no init orphan survives the timeout',
     descGone, `descendant pid ${descPid} survived the group kill`);
 
-  const clean22 = await server.runInOwnGroup('echo hello; echo oops >&2', 5000);
+  const clean22 = await server.runInOwnGroup(...sh('clean.sh', 'echo hello\necho oops >&2'), 5000);
   t('a clean exit is code 0 with both streams captured, timedOut false',
     clean22.code === 0 && clean22.timedOut === false && clean22.stdout.trim() === 'hello' && clean22.stderr.trim() === 'oops',
     `code=${clean22.code} stdout=${JSON.stringify(clean22.stdout)} stderr=${JSON.stringify(clean22.stderr)}`);
 
-  const fail22 = await server.runInOwnGroup('echo bad >&2; exit 7', 5000);
+  const fail22 = await server.runInOwnGroup(...sh('fail.sh', 'echo bad >&2\nexit 7'), 5000);
   t('a non-zero exit surfaces its code with no timeout claim',
     fail22.code === 7 && fail22.timedOut === false && fail22.stderr.trim() === 'bad',
     `code=${fail22.code} timedOut=${fail22.timedOut}`);
@@ -1915,9 +1929,9 @@ exec sleep 3600
   // arrives before the flag is set can land whole, so the retained bytes stop at
   // maxBuffer + one chunk no matter how much the command prints.
   const line89 = '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789';
-  const spew = (n) => `i=0; while [ $i -lt ${n} ]; do echo ${line89}; i=$((i+1)); done`;
-  const big22 = await server.runInOwnGroup(spew(200), 20000, 2048);   //  20.2 kB out
-  const huge22 = await server.runInOwnGroup(spew(1600), 20000, 2048); // 161.6 kB out
+  const spew = (n) => sh(`spew${n}.sh`, `i=0; while [ $i -lt ${n} ]; do echo ${line89}; i=$((i+1)); done`);
+  const big22 = await server.runInOwnGroup(...spew(200), 20000, 2048);   //  20.2 kB out
+  const huge22 = await server.runInOwnGroup(...spew(1600), 20000, 2048); // 161.6 kB out
   const CHUNK = 65536;
   t('stdout past maxBuffer is flagged on both sizes',
     big22.stdoutOverflow === true && huge22.stdoutOverflow === true,
@@ -2075,6 +2089,191 @@ exec sleep 3600
   for (const [k, v] of Object.entries({
     maxHarvestDays: '7', durationFilterEnabled: 'false', minDurationMinutes: '0', maxDurationMinutes: '720'
   })) await setCfg(k, v);
+}
+
+// ── 25. Route guards + path containment + argv integrity (code-scanning fix) ──
+// Why this exists: a URL segment reached four file sinks (a folder, a sidecar, an
+// RSS cache file, the index/shufflebag lookup) and a fetch URL with no shape check
+// at all, and every command ran through `/bin/sh -c "<line>"`, so a value carrying
+// a `$`, a `;` or a quote WAS shell syntax. The fix is (a) whitelist the segment at
+// the route head, (b) CONTAIN every join — a test on the segment alone is not what
+// the path-injection rule accepts as a barrier — and (c) spawn argv. These drive
+// the live compiled routes and the real resolver: a unit test of a private helper
+// would prove nothing about the wire.
+{
+  const BASE = 'http://127.0.0.1:3000';
+  const call = async (method, urlPath, body) => {
+    const r = await fetch(BASE + urlPath, {
+      method,
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const text = await r.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* some routes answer text */ }
+    return { status: r.status, json, text };
+  };
+
+  // Encoded so the bad value SURVIVES routing: `%2f` decodes to `/` only inside
+  // req.params, and `%2e` to `.`. A bare `.`/`..` segment is a different case and
+  // is measured, not assumed: Express normalizes the REQUEST path before routing,
+  // so `%2e%2e` and `%2e` never reach any handler and answer 404 from the router.
+  // Everything below does reach one, so 400-with-error is the assertion that
+  // proves OUR guard ran rather than the framework's.
+  const BAD_REACHABLE = [
+    ['encoded-slash', 'a%2fb'],
+    ['encoded-traversal', '%2e%2e%2fetc'],
+    ['trailing-dotdot', '%2e%2e%2f'],
+    ['absolute', '%2fetc%2fpasswd'],
+    ['command-subst', '%24%28id%29'],
+    ['backticks', '%60x%60'],
+    ['semicolon', '%3b'],
+    ['overlong', 'A'.repeat(200)]
+  ];
+  const BAD_ROUTER = [['dotdot', '%2e%2e'], ['dot', '%2e']];
+
+  // (a) Every route that takes an id refuses a malformed one BEFORE touching the
+  // DB, the cache dir, or GrabbyTube.
+  const videoRoutes = [
+    ['PATCH', '/api/video/{}/progress', { progress: 0.5 }],
+    ['POST', '/api/video/{}/watched', {}],
+    ['PATCH', '/api/video/{}/watched', { watched: false }],
+    ['PATCH', '/api/video/{}/protect', { protected: true }],
+    ['GET', '/api/stream/{}', undefined],
+    ['DELETE', '/api/video/{}/grabby', undefined]
+  ];
+  const channelRoutes = [
+    ['PATCH', '/api/channels/{}/active', { active: false }],
+    ['PATCH', '/api/channels/{}/duration', { minDuration: 1 }],
+    ['DELETE', '/api/channels/{}', undefined]
+  ];
+
+  // Measured against the compiled app, not assumed: a bare `.`/`..` segment is
+  // normalized out of the REQUEST path by the router, so it never reaches a
+  // handler and answers 404. Everything else decodes into req.params and does
+  // reach one, so 400-with-a-body is what proves OUR guard ran.
+  const checkRoutes = async (routes, label) => {
+    let ok = true, detail = '', routerOk = true, routerDetail = '';
+    for (const [method, tpl, body] of routes) {
+      for (const [name, enc] of BAD_REACHABLE) {
+        const r = await call(method, tpl.replace('{}', enc), body);
+        if (r.status !== 400) { ok = false; detail = `${method} ${tpl} ${name} -> ${r.status} ${r.text.slice(0, 50)}`; }
+      }
+      for (const [name, enc] of BAD_ROUTER) {
+        const r = await call(method, tpl.replace('{}', enc), body);
+        if (r.status !== 404) { routerOk = false; routerDetail = `${method} ${tpl} ${name} -> ${r.status}`; }
+      }
+    }
+    t(`${label}: ${routes.length * BAD_REACHABLE.length} malformed ids reach a handler, all answer 400 (a/b, ../etc, ../, /etc/passwd, $(id), \`x\`, ;, 200 chars)`,
+      ok, detail);
+    t(`${label}: a bare "." / ".." segment never reaches a handler (router answers 404)`,
+      routerOk, routerDetail);
+  };
+  await checkRoutes(videoRoutes, 'video routes');
+  await checkRoutes(channelRoutes, 'channel routes');
+  const junkPost = await call('POST', '/api/channels', { channelId: '../evil', title: 'Junk' });
+  t('POST /api/channels: a junk channelId is refused, not upserted',
+    junkPost.status === 400 && junkPost.json?.error === 'Bad channel id',
+    `${junkPost.status} ${junkPost.text.slice(0, 80)}`);
+  const junkRow = await prisma.channel.count({ where: { channelId: '../evil' } });
+  t('POST /api/channels: the refused id never reached the DB', junkRow === 0, `rows=${junkRow}`);
+
+  // (b) A well-formed id is NOT collateral damage: the same verbs still work.
+  const keepChan = 'UCGuardOk25aaaaaaaaaaaaaa';
+  await prisma.channel.upsert({
+    where: { channelId: keepChan },
+    update: { title: 'Guard OK 25' },
+    create: { channelId: keepChan, title: 'Guard OK 25', order: 9999 }
+  });
+  const keepVid = 'ZGuardVid25';
+  fs.mkdirSync(path.join(CACHE_DIR, keepVid), { recursive: true });
+  fs.writeFileSync(path.join(CACHE_DIR, keepVid, `${keepVid}.mp3`), 'guard');
+  // The row carries an ABSOLUTE audioPath, as every row in a real deployment does
+  // (the DB stores what the container mounts); /api/stream sends that value.
+  const absPath25 = path.join(CACHE_DIR, keepVid, `${keepVid}.mp3`);
+  await prisma.video.upsert({
+    where: { videoId: keepVid },
+    update: { watched: false, progress: 0, audioPath: absPath25, isGrabby: false },
+    create: {
+      videoId: keepVid, channelId: keepChan, title: 'Guard Vid 25',
+      publishedAt: new Date(), audioPath: absPath25, isGrabby: false
+    }
+  });
+  const okActive = await call('PATCH', `/api/channels/${keepChan}/active`, { active: false });
+  const okProgress = await call('PATCH', `/api/video/${keepVid}/progress`, { progress: 0.42 });
+  const okStream = await call('GET', `/api/stream/${keepVid}`, undefined);
+  t('routes: a real UC channel id and a real 11-char video id still work (never 400)',
+    okActive.status === 200 && okProgress.status === 200 && okProgress.json?.success === true &&
+      okStream.status === 200,
+    `active=${okActive.status} progress=${okProgress.status}/${okProgress.text.slice(0, 40)} stream=${okStream.status}`);
+  const okDel = await call('DELETE', `/api/channels/${keepChan}`, undefined);
+  t('routes: DELETE with a real id removes the channel (200, one row)',
+    okDel.status === 200 && okDel.json?.deletedChannel === 1,
+    `${okDel.status} ${okDel.text.slice(0, 80)}`);
+
+  // (c) The resolver may not name a file outside CACHE_DIR whatever the stored
+  // string claims: `..` is resolved by the KERNEL when the file is opened, so a
+  // stored `${CACHE_DIR}/../../etc/x` really did escape before.
+  const vidC = 'vidC1234567';
+  fs.mkdirSync(path.join(CACHE_DIR, vidC), { recursive: true });
+  fs.writeFileSync(path.join(CACHE_DIR, vidC, `${vidC}.mp3`), 'x');
+  const canonC = path.join(CACHE_DIR, vidC, `${vidC}.mp3`);
+  const hostile = [
+    '../../../../etc/passwd',
+    `${CACHE_DIR}/../../etc/passwd`,
+    '/etc/passwd',
+    `${vidC}/../${vidC}/${vidC}.mp3`,
+    `${vidC}//${vidC}.mp3`,
+    `${vidC}/./${vidC}.mp3`,
+    `..${vidC}/${vidC}.mp3`
+  ];
+  let inside = true, insideDetail = '';
+  for (const stored of hostile) {
+    const got = server.resolveGrabbyAudioPath(vidC, stored);
+    if (got !== '' && !got.startsWith(CACHE_DIR + path.sep)) {
+      inside = false; insideDetail = `${JSON.stringify(stored)} → ${got}`;
+    }
+  }
+  t('resolve: 7 traversal-shaped stored paths never name a file outside CACHE_DIR',
+    inside, insideDetail);
+  t('resolve: a traversal- or dot-prefixed path still finds the canonical file',
+    server.resolveGrabbyAudioPath(vidC, `${vidC}/../${vidC}/${vidC}.mp3`) === canonC &&
+      server.resolveGrabbyAudioPath(vidC, `${vidC}/./${vidC}.mp3`) === canonC,
+    JSON.stringify([
+      server.resolveGrabbyAudioPath(vidC, `${vidC}/../${vidC}/${vidC}.mp3`),
+      server.resolveGrabbyAudioPath(vidC, `${vidC}/./${vidC}.mp3`)
+    ]));
+  t('resolve: an absolute path from another host is not trusted, canonical wins',
+    server.resolveGrabbyAudioPath(vidC, '/etc/passwd') === canonC,
+    server.resolveGrabbyAudioPath(vidC, '/etc/passwd'));
+  t('resolve: a bogus videoId names nothing outside CACHE_DIR',
+    server.resolveGrabbyAudioPath('..', `${vidC}/${vidC}.mp3`) === '' ||
+      server.resolveGrabbyAudioPath('..', `${vidC}/${vidC}.mp3`).startsWith(CACHE_DIR + path.sep),
+    JSON.stringify(server.resolveGrabbyAudioPath('..', `${vidC}/${vidC}.mp3`)));
+
+  // (d) The runner hands arguments over as ARGV: what a shell would have executed
+  // must arrive as text, byte for byte, with nothing executed and nothing created.
+  const dirA = path.join(CACHE_DIR, 'argvintegrity');
+  fs.mkdirSync(dirA, { recursive: true });
+  const echoArgs = path.join(dirA, 'echoargs.sh');
+  fs.writeFileSync(echoArgs, '#!/bin/sh\nprintf \'%s\\n\' "$@"\n');
+  fs.chmodSync(echoArgs, 0o755);
+  const tricky = ['a b', 'c;d', '$(touch zzz)', '`touch yyy`', "q'q", 'x*y?', 'a|b', 'end\\'];
+  const rA = await server.runInOwnGroup('/bin/sh', [echoArgs, ...tricky], 10_000);
+  const lines = rA.stdout.split('\n').slice(0, tricky.length);
+  t('argv: metacharacters arrive as TEXT, one arg per line, byte for byte',
+    rA.code === 0 && JSON.stringify(lines) === JSON.stringify(tricky),
+    JSON.stringify(lines));
+  t('argv: nothing was command-substituted — the dir holds only the script',
+    JSON.stringify(fs.readdirSync(dirA).sort()) === JSON.stringify(['echoargs.sh']),
+    JSON.stringify(fs.readdirSync(dirA)));
+
+  await prisma.video.deleteMany({ where: { videoId: keepVid } });
+  await prisma.channel.deleteMany({ where: { channelId: keepChan } });
+  await prisma.config.delete({ where: { key: 'currentVideoId' } }).catch(() => {});
+  fs.rmSync(path.join(CACHE_DIR, keepVid), { recursive: true, force: true });
+  fs.rmSync(path.join(CACHE_DIR, vidC), { recursive: true, force: true });
+  fs.rmSync(dirA, { recursive: true, force: true });
 }
 await prisma.$disconnect();
 console.log(fail === 0 ? `\nT2 PASS — ${pass} assertions\n` : `\nT2 FAIL — ${fail}/${pass + fail} failed\n`);

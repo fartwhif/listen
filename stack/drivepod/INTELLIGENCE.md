@@ -55,7 +55,8 @@ Prefer combined video+audio streams and extract the audio client-side.
     last-resort fallback for the rare case no combined format exists.
 
 Changed in:
-  - DrivePod:   backend/src/server.ts — downloadCmd in `getBaseYtDlpCommand()`
+  - DrivePod:   backend/src/server.ts — the download flag vector (then `getBaseYtDlpCommand()`,
+    now `ytDlpBaseArgs()`)
   - GrabbyTube: processor.py — `_build_yt_dlp_command()`
 
 ## Verification (real execution, post-fix)
@@ -91,7 +92,7 @@ This fix depends on Google continuing to 403 only the audio-only (and
 video-only) URLs from this IP. If it ever tightens to block ALL datacenter-IP
 streams (i.e. `b[acodec!=none]` also starts 403ing), the same fix stops working
 and you will need a residential exit — wire a `--proxy` into
-`getBaseYtDlpCommand()` (DrivePod) and the equivalent in GrabbyTube's
+`ytDlpBaseArgs()` (DrivePod, formerly `getBaseYtDlpCommand()`) and the equivalent in GrabbyTube's
 processor. Symptom to watch: 403s on the **combined** stream, not just audio-only.
 
 ## Secondary (unrelated) known issue

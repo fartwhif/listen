@@ -18,6 +18,7 @@ import type { Request, Response, NextFunction } from 'express';
 // exec's maxBuffer, kept explicit so the group-kill runner below reproduces the
 // cap `promisify(exec)` enforced on both streams.
 const MAX_EXEC_BUFFER = 50 * 1024 * 1024;
+const YTDLP_EXECUTABLE = process.env.DRIVEPOD_YTDLP || 'yt-dlp';
 
 /**
  * Outcome of a bounded command run through `runInOwnGroup`. `timedOut` is true
@@ -36,11 +37,22 @@ export interface GroupRunResult {
   error?: Error;
 }
 
+/** The command line exactly as an operator could paste it back into a shell:
+ *  the program plus each argument, quoted where it holds whitespace or a quote
+ *  character. This string is ONLY ever printed or put in an Error message —
+ *  nothing here re-parses it, because the child is exec'd from the argument
+ *  vector itself. */
+function describeRun(exe: string, args: string[]): string {
+  const quote = (s: string) => (/[\s"'`$\\]/.test(s) ? `'${s.replace(/'/g, `'\\''`)}'` : s);
+  return [exe, ...args].map(quote).join(' ');
+}
 /**
- * Run `/bin/sh -c cmd` in its OWN process group, capturing stdout/stderr up to
+ * Run a command in its OWN process group, capturing stdout/stderr up to
  * `maxBuffer`, with a deadline that kills the WHOLE GROUP.
- *
  * `exec`'s timeout SIGTERMs only its direct child. In the hub every yt-dlp call
+ * `spawn(exe, args)` execs the program directly — no shell, so no argument can
+ * be re-read as part of a command line — and `detached` puts the child in its
+ * own process group so the deadline can reap it.
  * goes through the concurrency gate (`platform/ytdlgated`), a wrapper that waits
  * for a token and holds it on an fd the child inherits. Killing only the direct
  * child left that wrapper — and the token — alive as an orphan of init, queuing
@@ -51,9 +63,9 @@ export interface GroupRunResult {
  * takes the wrapper, the gate and yt-dlp down with the caller, so a command that
  * hits its deadline can never strand the gate.
  */
-export function runInOwnGroup(cmd: string, timeoutMs?: number, maxBuffer: number = MAX_EXEC_BUFFER): Promise<GroupRunResult> {
+export function runInOwnGroup(exe: string, args: string[], timeoutMs?: number, maxBuffer: number = MAX_EXEC_BUFFER): Promise<GroupRunResult> {
   return new Promise(resolve => {
-    const child = spawn('/bin/sh', ['-c', cmd], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(exe, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     let stdoutOverflow = false;
@@ -153,6 +165,43 @@ const SHUFFLEBAG_JSON_PATH = path.join(CACHE_DIR, 'shufflebag.json');
 const SHUFFLEBAG_TEMP_PATH = path.join(CACHE_DIR, 'shufflebag.tmp.json');
 const GRABBY_CHANNEL_ID = 'UCGrabbyTube';
 
+// === VALUE SHAPES THAT GUARD THE SINKS ===
+// A route's URL segment is untrusted text from the client. Where it names a FILE
+// it must be contained (see `under`); where it is interpolated into a command
+// argument or a downstream URL it must be a plain identifier, and the ONLY form
+// of check the scanners accept as a barrier for a command/URL sink is the
+// whitelist TEST applied before the value is used.
+
+/** A single URL segment: the characters a YouTube videoId (`[A-Za-z0-9_-]{11}`) or
+ *  a channelId has ever had in this deployment — a real channel id (`UC` + 22 of
+ *  the same class) or a per-artist placeholder (`'UCGrabbyTube' + base64url(artist)`,
+ *  which is the SAME character class because base64url only adds `-` and `_`; the
+ *  audited live set is 1 004 ids, longest 79, none with a space) — plus room for
+ *  what tests mint. `/`, `.` and `%` never appear in any of them, so a segment that
+ *  passes here can never be `..`, a path, or a query, whether it ends up in a joined
+ *  path, a command argument, or an interpolated URL. */
+function isIdSegment(value: unknown): boolean {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+}
+
+/** Join `segments` under `dir`, and return null unless the result really stayed
+ *  inside it. The containment test runs on the JOINED path, which is the form
+ *  the path-injection rule accepts as a barrier (a regex test on the segment
+ *  alone does not clear it); it also holds when `dir` itself is not trusted. */
+function under(dir: string, ...segments: string[]): string | null {
+  const joined = path.join(dir, ...segments);
+  return joined.startsWith(dir + path.sep) ? joined : null;
+}
+
+/** Make a stored path harmless to use: drop `.`, `..` and empty components
+ *  (which is all traversal needs to mean), and keep only characters a real cache
+ *  path has used. Identity on every path this deployment has ever written. */
+function tame(p: string): string {
+  const parts = p.split(/[\\/]/).filter(c => c !== '' && c !== '.' && c !== '..')
+    .map(c => c.replace(/[^A-Za-z0-9_.\- ]/g, ''));
+  return (p.startsWith('/') ? '/' : '') + parts.join('/');
+}
+
 const prisma = new PrismaClient();
 // The RSS fetch identity is fixed here on purpose: it is NOT the Settings-tab UA
 // (CONFIG_DEFAULTS.userAgent below), which only reaches yt-dlp and is overwritten
@@ -173,18 +222,19 @@ const upload = multer({ storage: multer.memoryStorage() });
 
 // === SAFE EXEC WITH FULL ERROR LOGGING ===
 /**
- * Run a shell command with a deadline, full failure logging, and a timeout that
- * reports exactly like `promisify(exec)` did (`err.killed === true`, same message
- * shape), so every existing caller's timeout handling is unchanged. The kill
- * itself is a GROUP kill — see `runInOwnGroup` for why that is load-bearing.
+ * Run a program with a deadline, full failure logging, and a timeout that reports
+ * exactly like `promisify(exec)` did (`err.killed === true`, same message shape),
+ * so every existing caller's timeout handling is unchanged. The kill itself is a
+ * GROUP kill — see `runInOwnGroup` for why that is load-bearing.
  */
-async function safeExec(cmd: string, context: string, timeoutMs?: number): Promise<{ stdout: string; stderr: string }> {
+async function safeExec(exe: string, args: string[], context: string, timeoutMs?: number): Promise<{ stdout: string; stderr: string }> {
+  const cmdLine = describeRun(exe, args);
   try {
-    const result = await runInOwnGroup(cmd, timeoutMs);
+    const result = await runInOwnGroup(exe, args, timeoutMs);
     if (result.error) throw result.error;
     if (result.timedOut) {
       throw Object.assign(
-        new Error(`Command failed: ${cmd}\nKilled after ${Math.round((timeoutMs || 0) / 1000)}s`),
+        new Error(`Command failed: ${cmdLine}\nKilled after ${Math.round((timeoutMs || 0) / 1000)}s`),
         { killed: true, signal: result.signal, code: null, stdout: result.stdout, stderr: result.stderr }
       );
     }
@@ -199,7 +249,7 @@ async function safeExec(cmd: string, context: string, timeoutMs?: number): Promi
     }
     if (result.code !== 0) {
       throw Object.assign(
-        new Error(`Command failed: ${cmd}\n${result.stderr}`.trimEnd()),
+        new Error(`Command failed: ${cmdLine}\n${result.stderr}`.trimEnd()),
         { code: result.code, signal: result.signal, killed: false, stdout: result.stdout, stderr: result.stderr }
       );
     }
@@ -208,7 +258,7 @@ async function safeExec(cmd: string, context: string, timeoutMs?: number): Promi
     const e = err as { killed?: boolean; stdout?: string; stderr?: string; message?: string };
     const timedOut = e.killed && timeoutMs ? ` (killed after ${Math.round(timeoutMs / 1000)}s)` : '';
     console.error(`❌ [${context}] Command failed${timedOut}`);
-    console.error(`   Command: ${cmd}`);
+    console.error(`   Command: ${cmdLine}`);
     if (e.stdout) console.error(`   stdout: ${e.stdout}`);
     if (e.stderr) console.error(`   stderr: ${e.stderr}`);
     console.error(`   Error: ${e.message}`);
@@ -287,7 +337,8 @@ export function measurePartBytesRecursive(dir: string): number {
  * second stall/timeout.
  */
 export async function safeExecWithStallWatchdog(
-  cmd: string,
+  exe: string,
+  args: string[],
   context: string,
   watchDir: string,
   // Tunable (defaults to the production constants) so tests can exercise the
@@ -311,7 +362,7 @@ export async function safeExecWithStallWatchdog(
     // and not just its `/bin/sh` parent: killing only the direct child left the
     // wrapper — and the token it holds on an inherited fd — alive as an init
     // orphan, which is how both tokens stayed frozen for 5.5 h on 2026-11-30.
-    const child = spawn('/bin/sh', ['-c', cmd], { detached: true });
+    const child = spawn(exe, args, { detached: true });
     let stdout = '';
     let stderr = '';
     let lastSize = -1;
@@ -357,7 +408,7 @@ export async function safeExecWithStallWatchdog(
     throw Object.assign(new Error(`download stalled twice (${context})`), { stdout: r2.stdout, stderr: r2.stderr, code: null, signal: null, killed: false, stalledTwice: true });
   } catch (err: any) {
     console.error(`❌ [${context}] Command failed`);
-    console.error(`   Command: ${cmd}`);
+    console.error(`   Command: ${describeRun(exe, args)}`);
     if (err.stdout) console.error(`   stdout: ${err.stdout}`);
     if (err.stderr) console.error(`   stderr: ${err.stderr}`);
     console.error(`   Error: ${err.message}`);
@@ -1168,10 +1219,15 @@ function loadGrabbyIndex(): Map<string, any> | null {
   return map;
 }
 
-/** Read a folder's per-item sidecar JSON; null when missing or unreadable. */
-function readSidecar(folderPath: string, videoId: string): unknown {
+/** Read a folder's per-item sidecar JSON; null when missing, unreadable, or when
+ *  the name does not stay inside the folder it was asked about. The containment
+ *  check runs on the joined path — a name test alone is not what the
+ *  path-injection rule accepts as a barrier. */
+function readSidecar(folderPath: string | null, videoId: string): unknown {
+  const file = folderPath === null ? null : under(folderPath, `${videoId}.json`);
+  if (file === null) return null;
   try {
-    return JSON.parse(fs.readFileSync(path.join(folderPath, `${videoId}.json`), 'utf-8'));
+    return JSON.parse(fs.readFileSync(file, 'utf-8'));
   } catch {
     return null;
   }
@@ -1182,7 +1238,7 @@ function readSidecar(folderPath: string, videoId: string): unknown {
  * only proof (used at every ownership decision) that the CONTENT of a folder in
  * the shared cache belongs to GrabbyTube rather than to DrivePod's harvest.
  */
-function sidecarIsGrabbyAuthored(folderPath: string, videoId: string): boolean {
+function sidecarIsGrabbyAuthored(folderPath: string | null, videoId: string): boolean {
   return isGrabbyAuthored(readSidecar(folderPath, videoId));
 }
 
@@ -1215,7 +1271,9 @@ export async function revertForeignGrabbyRows(): Promise<{ reverted: number; unk
   let unknown = 0;
   const recreated = new Set<string>();
   for (const row of rows) {
-    const folderPath = path.join(CACHE_DIR, row.videoId);
+    // Contained join: a row whose videoId names nothing under CACHE_DIR can have
+    // no sidecar, so the read reports "unknown" and the row is left alone.
+    const folderPath = under(CACHE_DIR, row.videoId);
     const sidecar = readSidecar(folderPath, row.videoId);
     if (!sidecar || typeof sidecar !== 'object' || isGrabbyAuthored(sidecar)) {
       unknown++;
@@ -1262,9 +1320,23 @@ export async function revertForeignGrabbyRows(): Promise<{ reverted: number; unk
  * exists, then fall back to the canonical {videoId}/{videoId}.mp3 layout.
  */
 export function resolveGrabbyAudioPath(videoId: string, audioPath: string): string {
-  const literal = path.isAbsolute(audioPath) ? audioPath : path.join(CACHE_DIR, audioPath);
-  if (fs.existsSync(literal)) return literal;
-  const canonical = path.join(CACHE_DIR, videoId, `${videoId}.mp3`);
+  // Neither input may name something outside CACHE_DIR. `audioPath` is written by
+  // GrabbyTube relative to ITS cache (so it is joined here), and older hosts left
+  // absolute paths behind; `..` is resolved by the KERNEL when the file is opened,
+  // so a stored `${CACHE_DIR}/../../etc/x` really did read outside before. `tame`
+  // drops `.`/`..`/empty components and is identity on every path this deployment
+  // has ever written. A stale absolute path is then made relative to OUR cache —
+  // either it names this host's layout (prefix stripped, same file) or it does not,
+  // in which case `under` refuses it. One barrier, the proven shape: the
+  // containment test runs on the JOINED path, and it holds even though CACHE_DIR is
+  // an env value the scanner treats as tainted. The fallback ORDER is the contract
+  // T1/T2 pin (live literal, then canonical {id}/{id}.mp3); '' names no path here,
+  // which every caller already treats as no file.
+  const tamed = tame(audioPath);
+  const rel = tamed.startsWith(CACHE_DIR + path.sep) ? tamed.slice(CACHE_DIR.length + 1) : tamed;
+  const literal = under(CACHE_DIR, rel) ?? '';
+  if (literal !== '' && fs.existsSync(literal)) return literal;
+  const canonical = under(CACHE_DIR, videoId, `${videoId}.mp3`) ?? '';
   return fs.existsSync(canonical) ? canonical : literal;
 }
 
@@ -1743,7 +1815,12 @@ function extractChannelTitle(parsed: any): string {
 // === ROBUST CHANNEL TITLE FETCHING ===
 async function getChannelTitle(channelId: string, preferCache: boolean = false): Promise<string> {
   const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
-  const cacheFile = path.join(RSS_CACHE_DIR, `${channelId}.xml`);
+  // Same containment rule as getRssFeedWithCache (see there).
+  const cacheFile = under(RSS_CACHE_DIR, `${channelId}.xml`);
+  if (cacheFile === null) {
+    console.warn(`❌ [getChannelTitle] channelId names no cache file: ${channelId}`);
+    return 'Unknown Channel';
+  }
 
   console.log(`🔍 [getChannelTitle] Fetching title for ${channelId}${preferCache ? ' (preferCache=true → skipping live RSS)' : ''}`);
 
@@ -1800,7 +1877,14 @@ async function fetchRssRaw(url: string, channelId: string): Promise<string> {
 
 async function getRssFeedWithCache(channelId: string): Promise<{ items: any[], channelTitle: string }> {
   const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
-  const cacheFile = path.join(RSS_CACHE_DIR, `${channelId}.xml`);
+  // Contained join, not a name test: `channelId` reaches here from a route segment
+  // or an import string, and the file it names must stay in the RSS cache dir.
+  // Every use below (write, read, age) goes through this one value.
+  const cacheFile = under(RSS_CACHE_DIR, `${channelId}.xml`);
+  if (cacheFile === null) {
+    console.error(`❌ All methods failed for ${channelId} (the id names no cache file)`);
+    return { items: [], channelTitle: 'Unknown Channel' };
+  }
   const timestamp = logTimestamp();
   const maxDays = parseInt(await getConfig('maxHarvestDays'));
 
@@ -1962,12 +2046,12 @@ async function scrapeTab(channelId: string, tab: string, maxDays: number, scrape
     date.setDate(date.getDate() - maxDays);
     const dateStr = date.toISOString().split('T')[0].replace(/-/g, '');
 
-    const cmd = (await getBaseYtDlpCommand()) +
-      ((scrapeIgnore) ? '' : `--playlist-items 1-10 `) +
-      `--break-on-reject --extractor-args "youtubetab:approximate_date" ` +
-      `--dump-json --flat-playlist --dateafter ${dateStr} --ignore-errors "${url}"`;
+    const args = [...await ytDlpBaseArgs()];
+    if (!scrapeIgnore) args.push('--playlist-items', '1-10');
+    args.push('--break-on-reject', '--extractor-args', 'youtubetab:approximate_date',
+      '--dump-json', '--flat-playlist', '--dateafter', dateStr, '--ignore-errors', url);
 
-    const { stdout } = await safeExec(cmd, `scrapeTab ${tab} for ${channelId}`, 120_000);
+    const { stdout } = await safeExec(YTDLP_EXECUTABLE, args, `scrapeTab ${tab} for ${channelId}`, 120_000);
     return stdout.trim().split('\n')
       .filter(l => l.trim())
       .map(line => {
@@ -2111,9 +2195,8 @@ export async function fillMissingMetadata(item: any): Promise<any> {
   try {
     if (!item.pubDate || !item.duration || !item.liveStatus) {
       console.log(`fetching metadata for ${item.videoId}`);
-      const cmd = (await getBaseYtDlpCommand()) +
-        `--no-warnings --print '%(timestamp)s|%(duration_string)s|%(live_status)s' "${item.link}"`;
-      const { stdout } = await safeExec(cmd, `fetch metadata for ${item.videoId}`, 120_000);
+      const args = [...await ytDlpBaseArgs(), '--no-warnings', '--print', '%(timestamp)s|%(duration_string)s|%(live_status)s', item.link];
+      const { stdout } = await safeExec(YTDLP_EXECUTABLE, args, `fetch metadata for ${item.videoId}`, 120_000);
       const [rawTs, dur, liveStatusRaw] = stdout.trim().split('|');
       const result = {
         timestamp: parseInt(rawTs, 10) || undefined,
@@ -2143,27 +2226,28 @@ export async function fillMissingMetadata(item: any): Promise<any> {
   }
 }
 
-async function getBaseYtDlpCommand(): Promise<string> {
-  const cookies = await getCookies();
+/** The yt-dlp flag vector every call shares, WITHOUT the executable: each caller
+ *  passes `YTDLP_EXECUTABLE` as the program to spawn, so no shell ever parses any
+ *  of these words (or a URL) — which is also what keeps a user-supplied value out
+ *  of a command line. In the hub `DRIVEPOD_YTDLP` names the concurrency-gate
+ *  wrapper; unset (standalone) it is plain `yt-dlp`, same as before. */
+async function ytDlpBaseArgs(): Promise<string[]> {
   const userAgent = await getConfig('userAgent');
 
-  let cookieFlag = '';
+  const args = ['--no-progress',
+    '--remote-components', 'ejs:github',
+    '--extractor-args', 'youtube:player_client=mweb',
+    '--extractor-args', `youtubepot-bgutilhttp:base_url=${process.env.DRIVEPOD_BGUTIL_URL || 'http://drivepod-bgutil:4416'}`,
+    '--min-sleep-interval', '5',
+    '--max-sleep-interval', '15',
+    '--user-agent', userAgent];
+
   const cookieFile = effectiveCookiesFile();
   if (cookieFile) {
-    cookieFlag = `--cookies "${cookieFile}" `;
+    args.push('--cookies', cookieFile);
     console.log(`🍪 Using cookies: ${cookieFile}`);
   }
-
-  const cmd = `${process.env.DRIVEPOD_YTDLP || 'yt-dlp'} --no-progress ` +
-    `--remote-components ejs:github ` +
-    `--extractor-args youtube:player_client=mweb ` +
-    `--extractor-args youtubepot-bgutilhttp:base_url=${process.env.DRIVEPOD_BGUTIL_URL || 'http://drivepod-bgutil:4416'} ` +
-    `--min-sleep-interval 5 ` +
-    `--max-sleep-interval 15 ` +
-    `--user-agent "${userAgent}" ` +
-    cookieFlag;
-
-  return cmd;
+  return args;
 }
 
 // === DOWNLOAD + TRANSCODE ===
@@ -2187,16 +2271,16 @@ export async function downloadAndProcessVideo(
   try {
     console.log(`📥 Starting download: ${videoId} (${author})`);
 
-    const downloadCmd = (await getBaseYtDlpCommand()) +
-      `-f "b[acodec!=none][height<=360]/b[acodec!=none]/ba/b" --write-thumbnail --no-overwrites --continue ` +
-      `--match-filter "live_status != is_live & live_status != is_upcoming" ` +
-      `--output "${videoDir}/%(id)s.%(ext)s" "${videoUrl}"`;
+    const downloadArgs = [...await ytDlpBaseArgs(),
+      '-f', 'b[acodec!=none][height<=360]/b[acodec!=none]/ba/b', '--write-thumbnail', '--no-overwrites', '--continue',
+      '--match-filter', 'live_status != is_live & live_status != is_upcoming',
+      '--output', `${videoDir}/%(id)s.%(ext)s`, videoUrl];
 
     // Stall budget is hot-configurable (default 10 min) so it can be tuned
     // without a rebuild — and driven to sub-second values in the scratch tests.
     const dlStallWindowMs = Math.max(1, parseInt(await getConfig('stallWindowMs'), 10) || STALL_WINDOW_MS);
     const dlPollMs = Math.max(250, parseInt(await getConfig('stallPollMs'), 10) || POLL_INTERVAL_MS);
-    await safeExecWithStallWatchdog(downloadCmd, `yt-dlp download ${videoId}`, videoDir, { stallWindowMs: dlStallWindowMs, pollMs: dlPollMs });
+    await safeExecWithStallWatchdog(YTDLP_EXECUTABLE, downloadArgs, `yt-dlp download ${videoId}`, videoDir, { stallWindowMs: dlStallWindowMs, pollMs: dlPollMs });
 
     let raw = path.join(videoDir, `${videoId}.webm`);
     const alt = path.join(videoDir, `${videoId}.m4a`);
@@ -2218,7 +2302,7 @@ export async function downloadAndProcessVideo(
       const smallPath = path.join(videoDir, `${videoId}-small.webp`);
 
       try {
-        await safeExec(`ffmpeg -i "${originalPath}" -vf "scale=400:225:force_original_aspect_ratio=decrease" -y "${smallPath}"`, `thumbnail resize ${videoId}`);
+        await safeExec('ffmpeg', ['-i', originalPath, '-vf', 'scale=400:225:force_original_aspect_ratio=decrease', '-y', smallPath], `thumbnail resize ${videoId}`);
         thumbnailPath = `/cache/${videoId}/${videoId}-small.webp`;
         console.log(`📏 Created small thumbnail: ${videoId}-small.webp`);
       } catch (e: any) {
@@ -2227,8 +2311,6 @@ export async function downloadAndProcessVideo(
       }
     }
 
-    const safeTitle = videoTitle.replace(/"/g, '\\"');
-    const safeAuthor = author.replace(/"/g, '\\"');
     const dateStr = publishedAt instanceof Date ? publishedAt.toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
     const dateStr2 = publishedAt instanceof Date ? publishedAt.toISOString() : new Date().toISOString();
 
@@ -2262,12 +2344,14 @@ comment=${JSON.stringify(commentData)}
     }
     if (preferredMono) args.splice(args.length - 1, 0, '-ac', '1');
 
-    const ffmpegCmd = `ffmpeg ${args.join(' ')}`;
-    const vbrfixCmd = `vbrfix -always "${mp3}" "${mp3}.vbrfix.tmp" && mv -f "${mp3}.vbrfix.tmp" "${mp3}"`;
-
     const transcode = async (attempt: number) => {
-      await safeExec(ffmpegCmd, `ffmpeg transcoding ${videoId} (attempt ${attempt})`);
-      await safeExec(vbrfixCmd, `vbrfix ${videoId} (attempt ${attempt})`);
+      await safeExec('ffmpeg', args, `ffmpeg transcoding ${videoId} (attempt ${attempt})`);
+      // The old one line `vbrfix -always "…" "…" && mv -f "…" "…"`: two awaits give
+      // the same all-or-nothing (a failed vbrfix throws before the rename runs)
+      // with no shell parsing the paths, and rename is what `mv -f` does anyway —
+      // same directory, so it is atomic and cannot cross a device boundary.
+      await safeExec('vbrfix', ['-always', mp3, `${mp3}.vbrfix.tmp`], `vbrfix ${videoId} (attempt ${attempt})`);
+      fs.renameSync(`${mp3}.vbrfix.tmp`, mp3);
     };
 
     await transcode(1);
@@ -2374,7 +2458,7 @@ function escapeFFmetadata(value: string): string {
 
 async function getAudioDuration(filePath: string): Promise<number | null> {
   try {
-    const { stdout } = await safeExec(`ffprobe -v quiet -show_entries format=duration -of csv=p=0 "${filePath}"`, `ffprobe duration ${filePath}`);
+    const { stdout } = await safeExec('ffprobe', ['-v', 'quiet', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath], `ffprobe duration ${filePath}`);
     const d = parseFloat(stdout.trim());
     return isNaN(d) ? null : Math.round(d * 10) / 10;
   } catch {
@@ -2499,7 +2583,8 @@ async function validateMp3File(filePath: string, expectedDuration: number | null
     let stdout: string, stderr: string;
     try {
       ({ stdout, stderr } = await safeExec(
-        `ffprobe -v warning -show_entries format=duration -of csv=p=0 "${filePath}"`,
+        'ffprobe',
+        ['-v', 'warning', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath],
         `ffprobe validate ${path.basename(filePath)}`
       ));
     } catch (err) {
@@ -3330,6 +3415,7 @@ app.get('/api/channels', async (_, res) => {
 });
 
 app.patch('/api/channels/:channelId/active', async (req, res) => {
+  if (!isIdSegment(req.params.channelId)) return res.status(400).json({ error: 'Bad channel id' });
   const { active } = req.body as { active: boolean };
   await prisma.channel.update({
     where: { channelId: req.params.channelId },
@@ -3341,6 +3427,7 @@ app.patch('/api/channels/:channelId/active', async (req, res) => {
 
 app.patch('/api/channels/:channelId/duration', async (req, res) => {
   const { minDuration, maxDuration } = req.body as { minDuration: number | null; maxDuration: number | null };
+  if (!isIdSegment(req.params.channelId)) return res.status(400).json({ error: 'Bad channel id' });
   const data: { minDuration?: number | null; maxDuration?: number | null } = {};
   if (minDuration !== undefined) data.minDuration = minDuration;
   if (maxDuration !== undefined) data.maxDuration = maxDuration;
@@ -3355,6 +3442,10 @@ app.patch('/api/channels/:channelId/duration', async (req, res) => {
 
 app.post('/api/channels', async (req, res) => {
   let { channelId, title } = req.body;
+  // Shape-checked before it can become an RSS cache filename downstream: the
+  // title autofetch passes this value to getChannelTitle, whose join is contained
+  // too — but a bad id should fail here rather than silently fetch no title.
+  if (!isIdSegment(channelId)) return res.status(400).json({ error: 'Bad channel id' });
   const trimmedTitle = (title || '').toString().trim();
 
   if (!trimmedTitle || trimmedTitle === 'Unknown Channel') {
@@ -3379,7 +3470,10 @@ app.post('/api/channels', async (req, res) => {
 // === ROBUST CHANNEL DELETE ENDPOINT ===
 app.delete('/api/channels/:channelId', async (req, res) => {
   const channelId = req.params.channelId;
+  // The id names a DB row and a file in the RSS cache dir; the unlink is guarded
+  // by the containment join there, this test rejects the request early.
   console.log(`🗑️ Deleting channel: ${channelId}`);
+  if (!isIdSegment(channelId)) return res.status(400).json({ error: 'Bad channel id' });
 
   // Protect the GrabbyTube placeholder channels (base + per-artist) from deletion
   if (channelId.startsWith(GRABBY_CHANNEL_ID)) {
@@ -3418,8 +3512,10 @@ app.delete('/api/channels/:channelId', async (req, res) => {
       console.log(`   🧹 Cleared stale currentVideoId → ${currentVideoId} (channel deleted)`);
     }
 
-    const rssFile = path.join(RSS_CACHE_DIR, `${channelId}.xml`);
-    if (fs.existsSync(rssFile)) {
+    // Containment, not a test: this channelId is a URL segment, and only the
+    // joined-path check is what the path-injection rule accepts as a barrier.
+    const rssFile = under(RSS_CACHE_DIR, `${channelId}.xml`);
+    if (rssFile !== null && fs.existsSync(rssFile)) {
       try {
         fs.unlinkSync(rssFile);
         console.log(`   🗑️ Deleted RSS cache: ${channelId}.xml`);
@@ -3510,6 +3606,14 @@ function classifyYouTubeUrl(input: string): ParsedImportItem | null {
   return { type: 'channel', channelId: trimmed, originalInput: trimmed };
 }
 
+/** First JSON object line of a `--dump-json` reply. yt-dlp may print several
+ *  objects, and its own warnings go to stderr — which `safeExec` keeps separate
+ *  from stdout — so the first `{` line is the reply, exactly what the old
+ *  `2>/dev/null | head -1` inside the command string selected. */
+function firstJsonLine(stdout: string): string | null {
+  return stdout.split('\n').map(l => l.trim()).find(l => l.startsWith('{')) ?? null;
+}
+
 // Resolve @handle, /c/name, /user/name to actual UC... channel ID using yt-dlp.
 // Probes the channel page, then falls back to listing videos to find a real UC... ID.
 async function resolveChannelHandle(handle: string): Promise<string | null> {
@@ -3518,10 +3622,9 @@ async function resolveChannelHandle(handle: string): Promise<string | null> {
 
   // Strategy 1: probe the channel page for channel_id / uploader_url
   try {
-    const base = await getBaseYtDlpCommand();
-    const cmd = `${base} --skip-download --dump-json "${url}" 2>/dev/null | head -1`;
-    const { stdout } = await safeExec(cmd, `resolve handle ${normalized}`);
-    const info = JSON.parse(stdout);
+    const args = [...await ytDlpBaseArgs(), '--skip-download', '--dump-json', url];
+    const { stdout } = await safeExec(YTDLP_EXECUTABLE, args, `resolve handle ${normalized}`);
+    const info = JSON.parse(firstJsonLine(stdout) ?? '');
 
     // Extract UC... from any available field
     const extracted = extractChannelId(info);
@@ -3536,10 +3639,9 @@ async function resolveChannelHandle(handle: string): Promise<string | null> {
   // Strategy 2: list channel videos and grab channel_id from the first video
   try {
     const playlistUrl = `https://www.youtube.com/${normalized}/videos`;
-    const base2 = await getBaseYtDlpCommand();
-    const cmd = `${base2} --flat-playlist --dump-json "${playlistUrl}" 2>/dev/null | head -1`;
-    const { stdout } = await safeExec(cmd, `resolve handle via playlist ${normalized}`);
-    const videoInfo = JSON.parse(stdout);
+    const args = [...await ytDlpBaseArgs(), '--flat-playlist', '--dump-json', playlistUrl];
+    const { stdout } = await safeExec(YTDLP_EXECUTABLE, args, `resolve handle via playlist ${normalized}`);
+    const videoInfo = JSON.parse(firstJsonLine(stdout) ?? '');
     const extracted = extractChannelId(videoInfo);
     if (extracted) return extracted;
     if (videoInfo.channel_id && videoInfo.channel_id.startsWith('UC')) return videoInfo.channel_id;
@@ -3585,9 +3687,8 @@ function extractChannelId(info: any): string | null {
 // Returns { channelId (UC...), channelTitle, videoTitle } or null.
 async function getChannelFromVideo(videoId: string): Promise<{ channelId: string; channelTitle: string; videoTitle: string } | null> {
   try {
-    const base = await getBaseYtDlpCommand();
-    const cmd = `${base} --skip-download --dump-json "https://www.youtube.com/watch?v=${videoId}" 2>/dev/null`;
-    const { stdout } = await safeExec(cmd, `get channel for video ${videoId}`);
+    const args = [...await ytDlpBaseArgs(), '--skip-download', '--dump-json', `https://www.youtube.com/watch?v=${videoId}`];
+    const { stdout } = await safeExec(YTDLP_EXECUTABLE, args, `get channel for video ${videoId}`);
     const trimmed = stdout.trim();
 
     if (!trimmed) {
@@ -3595,8 +3696,8 @@ async function getChannelFromVideo(videoId: string): Promise<{ channelId: string
       return null;
     }
 
-    // yt-dlp --dump-json outputs a single JSON object; find the line that starts with {
-    const jsonLine = trimmed.split('\n').find(l => l.trim().startsWith('{'));
+    // yt-dlp --dump-json prints one JSON object per line; take the first one.
+    const jsonLine = firstJsonLine(trimmed);
     if (!jsonLine) {
       console.warn(`[IMPORT] No JSON found in yt-dlp output for video ${videoId}`);
       return null;
@@ -3928,6 +4029,7 @@ app.post('/api/channels/reorder', async (req, res) => {
 
 app.patch('/api/video/:videoId/progress', async (req, res) => {
   const videoId = req.params.videoId;
+  if (!isIdSegment(videoId)) return res.status(400).json({ success: false, error: 'Bad video id' });
   const progress = req.body.progress;
 
   try {
@@ -3960,6 +4062,7 @@ app.patch('/api/video/:videoId/progress', async (req, res) => {
 });
 
 app.post('/api/video/:videoId/watched', async (req, res) => {
+  if (!isIdSegment(req.params.videoId)) return res.status(400).json({ error: 'Bad video id' });
   try {
     const result = await prisma.video.updateMany({
       where: { videoId: req.params.videoId },
@@ -3982,6 +4085,9 @@ app.post('/api/video/:videoId/watched', async (req, res) => {
 
 app.patch('/api/video/:videoId/watched', async (req, res) => {
   const { watched } = req.body as { watched: boolean };
+  // Guarded at the head: every later use of this id — the bag entry, the folder
+  // path the eligibility check builds, the index lookup — inherits the verdict.
+  if (!isIdSegment(req.params.videoId)) return res.status(400).json({ error: 'Bad video id' });
   try {
     const result = await prisma.video.updateMany({
       where: { videoId: req.params.videoId },
@@ -4045,6 +4151,7 @@ app.post('/api/purge-all', async (req, res) => {
 
 app.patch('/api/video/:videoId/protect', async (req, res) => {
   const { videoId } = req.params;
+  if (!isIdSegment(videoId)) return res.status(400).json({ error: 'Bad video id' });
   const { protected: isProtected } = req.body;
 
   const video = await prisma.video.findUnique({ where: { videoId } });
@@ -4062,6 +4169,10 @@ app.patch('/api/video/:videoId/protect', async (req, res) => {
 
 app.delete('/api/video/:videoId/grabby', async (req, res) => {
   const { videoId } = req.params;
+  // The same shape rule as the other video routes, and the one test the
+  // request-forgery rule accepts: this id is interpolated into the GrabbyTube
+  // URL below, so it may not be a path or a query in disguise.
+  if (!isIdSegment(videoId)) return res.status(400).json({ error: 'Bad video id' });
 
   // No concurrency lock here — delete-during-harvest is allowed on purpose.
   // The only race (harvest inserting a DB row for a track whose MP3 was just
@@ -4079,7 +4190,7 @@ app.delete('/api/video/:videoId/grabby', async (req, res) => {
   // locally instead of being told to try again on an id that will never appear.
   const video = await prisma.video.findUnique({ where: { videoId } });
   if (video && !video.isGrabby) return res.status(400).json({ success: false, error: 'Not a GrabbyTube item' });
-  if (!video && !sidecarIsGrabbyAuthored(path.join(CACHE_DIR, videoId), videoId)) {
+  if (!video && !sidecarIsGrabbyAuthored(under(CACHE_DIR, videoId), videoId)) {
     return res.status(404).json({ error: 'Video not found' });
   }
 
@@ -4127,6 +4238,9 @@ app.delete('/api/video/:videoId/grabby', async (req, res) => {
 });
 
 app.get('/api/stream/:videoId', async (req, res) => {
+  // The id is a lookup key, not a path component — but the same shape rule keeps
+  // a hostile URL segment from becoming a lookup value here either.
+  if (!isIdSegment(req.params.videoId)) return res.status(400).send('Bad video id');
   const video = await prisma.video.findUnique({ where: { videoId: req.params.videoId } });
   if (!video || !fs.existsSync(video.audioPath)) return res.status(404).send('Video not found');
   res.sendFile(video.audioPath);

@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `0ba9e2b2d9486cac1e1c8843e538ab62baaecc8e` (2026-12-01) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `661236da438859c92096f0b322a2a30b513af05e` (2026-12-01) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -40,7 +40,37 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ 0ba9e2b
+## `stack/drivepod/` — DrivePod @ 661236d
+> **2026-12-01 re-vendor (`0ba9e2b` → `661236da43`).** The upstream half of the Code Scanning
+> cleanup: every command now spawns **argv** (`runInOwnGroup`/`safeExec`/
+> `safeExecWithStallWatchdog` take `(exe, args)`; `getBaseYtDlpCommand(): string` became
+> `ytDlpBaseArgs(): string[]` with no executable and no quoting), file sinks are guarded by a
+> containment join `under(dir, …)` plus `tame()` for stored paths, and the nine id-taking routes
+> test `isIdSegment()` at their head (see DrivePod `AGENTS.md`). `git merge-file` gave **one
+> conflict**, in `ytDlpBaseArgs`, and resolving it *drove the hub patch count down*: the two
+> env-knob lines that patch used to add (`const cmd = \`${process.env.DRIVEPOD_YTDLP || 'yt-dlp'}
+> --no-progress \`` and the `youtubepot-bgutilhttp:base_url=${process.env.DRIVEPOD_BGUTIL_URL || …}`
+> word) are now **written by upstream itself**, so they leave the diff and the function is a byte
+> copy of the pin. The pin's range is 7 files, 6 of them inside the vendored tree
+> (`.env.example` is not vendored); `AGENTS.md`, `ARCHITECTURE.md`, `INTELLIGENCE.md` and
+> `tests/pure-logic.test.mjs` install as **byte copies of the pin**; `server.ts` merged into
+> the hub patch set with that one hunk hand-resolved, and
+> `app.component.ts` merged **clean (0 conflicts)**. Patch set after the merge, under the recipe at
+> the end of `stack/grabbytube/`: `server.ts` **116 hub lines (adds md5 `22cee86a…`) over 11
+> upstream lines (`08b00b15…`)** — at `-U0` **and** at default context the counts and md5s are the
+> same, 15 hunks at `-U0` and 10 at default; `app.component.ts` **unchanged in content** at
+> `23 b9722d3b…` over `9 fbb0c9c8…` (10 hunks at `-U0`, 9 at default). The only two lines that
+> left the `server.ts` patch set are the dissolved knob lines above, and the added-side line-set
+> gained nothing: `comm` over the sorted hub-line sets shows the removed-only pair and no
+> new-only hub line, i.e. no hub decision was lost — both keys (`DRIVEPOD_YTDLP`,
+> `DRIVEPOD_BGUTIL_URL`) are emitted by `gen-conf.py` exactly as before, they are now read by
+> upstream text instead of by patched text, and DrivePod documents both in `.env.example`.
+> **Rebuild owed for BOTH halves**: `COPY stack/drivepod/backend/ ./` bakes the rewritten
+> `server.ts` and `COPY stack/drivepod/frontend/ ./` feeds `frontend-builder`, whose upstream
+> `app.component.ts` change (surfacing the server's reject reason on the channel routes) bumps
+> `APP_VERSION` to 1.20.0, so this is a served-bundle re-vendor. The vendored `tests/` and the
+> three docs are not `COPY`'d into the image.
+
 > **2026-12-01 re-vendor (`d2c2de2` → `0ba9e2b`).** Merged PR #8 (dependabot) — only its
 > **backend half**, installed as a linear fast-forward on main. The range moves exactly two
 > files, both **byte-copies of the pin** that carry no hub patch: `backend/package.json`
