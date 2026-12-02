@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `661236da438859c92096f0b322a2a30b513af05e` (2026-12-01) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `5c86a2551f0712e2a9c1d6c5399738f52a5f2837` (2026-12-02) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -40,7 +40,17 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ 661236d
+## `stack/drivepod/` — DrivePod @ 5c86a25
+> **2026-12-02 re-vendor (`661236da43` → `5c86a2551f`), one doc line.** DrivePod fixed a stale
+> current-state claim in its own `ARCHITECTURE.md` (the stated `APP_VERSION` constant, 1.19.0 →
+> 1.20.0 — the bump its frontend change in `661236da43` made). `git rev-parse` proves every OTHER
+> vendored path is the same blob at both SHAs (`server.ts` `b2211fb6…`, `app.component.ts`
+> `01d8cfb3…`, `AGENTS.md` `c7fc4635…`, `INTELLIGENCE.md` `3247ba88…`,
+> `tests/pure-logic.test.mjs` `a22d788b…`), so the patch set is untouched by construction and
+> `ARCHITECTURE.md` re-installs as a byte copy of the new pin (`7a4b1a3c…` = `git hash-object` of
+> the vendored copy). **No rebuild owed**: `COPY` takes only `stack/drivepod/backend/` and
+> `stack/drivepod/frontend/`, and the served bundle is the `661236da43` one described below.
+
 > **2026-12-01 re-vendor (`0ba9e2b` → `661236da43`).** The upstream half of the Code Scanning
 > cleanup: every command now spawns **argv** (`runInOwnGroup`/`safeExec`/
 > `safeExecWithStallWatchdog` take `(exe, args)`; `getBaseYtDlpCommand(): string` became

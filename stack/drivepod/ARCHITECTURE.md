@@ -83,7 +83,7 @@ Key structural facts:
   components; tabs are `@if (activeTab() === …)` blocks in a single template.
   **There is no login page, no auth guard, no HTTP interceptor** — the router
   has exactly one route (`''` → AppComponent, wildcard redirects to it).
-- **Frontend app version constant**: `1.19.0` (`APP_VERSION` in app.component.ts —
+- **Frontend app version constant**: `1.20.0` (`APP_VERSION` in app.component.ts —
   a console banner only; the bundle hashes are what bust caches).
 
 ---
