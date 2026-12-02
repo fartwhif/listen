@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `5c86a2551f0712e2a9c1d6c5399738f52a5f2837` (2026-12-02) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `f4110bace1bd16b7df06132a2e4690ee17c6dd32` (2026-12-02) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -28,7 +28,8 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 Each upstream's own deployment scaffolding — `Dockerfile`,
 `docker-compose.yml`, `entrypoint.sh`, `wireguard/`, `.env`, `.env.example`,
-`data/` — plus DrivePod's `screenshots/`, FrogRock's `dnas/` (except
+`.github/` (dependabot config lives at the hub repo root, not per-tree), `data/`
+— plus DrivePod's `screenshots/` and `frontend/.vscode/`, FrogRock's `dnas/` (except
 `dnas/stream-fix/`, which becomes `stack/streamfix/`) and its `frogrock.log`.
 The hub replaces all of it: one Dockerfile, one compose file, one entrypoint,
 one WireGuard tunnel, one `.env`.
@@ -40,7 +41,69 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ 5c86a25
+## `stack/drivepod/` — DrivePod @ f4110ba
+> **2026-12-02 re-vendor (`5c86a2551f` → `f4110bace1`).** Dependabot cleanup, landed as three
+> upstream commits: `b18e4e0b30` (backend `overrides`: effect 3.21.0 → 3.22.6, deepmerge-ts
+> 7.1.5 → 8.0.2 — both are EXACT pins of `@prisma/config` 6.19.3, so a range edit cannot reach a
+> patched release), `a1b0682662` (**Angular 21 → 22**: the whole framework family to 22.3.2,
+> build/cli 22.3.0, TypeScript ~6.0.3, plus the migration's semantic annotations), and
+> `f4110bace1` (DrivePod's own `.github/dependabot.yml`, not vendored — see "What is NOT
+> vendored"; the hub has npm manifests only as vendored copies plus `vendor/bgutil/server/`, and no
+> dependabot of its own — those trees move by re-vendoring an upstream pin, never by an auto-PR).
+> Those 21 open advisories were 19 frontend dev-tree (16 tar, 1 glob, 2 minimatch) + 2 backend
+> runtime (`effect`, `deepmerge-ts`), and the 19 close by **ceasing to exist**: Angular 22 drops the
+> npm-install subtree that carried them — `pacote`/`cacache`/`node-gyp`/`tar`/`glob`/`minimatch` are
+> ABSENT from the installed 22 tree (verified in-image after the rebuild) and from its lockfile — where
+> an in-tree override of tar 8 would have broken pacote's `stream.pipe(tar.x())` and node-gyp's
+> `pipeline(res.body, tar.extract())`: `tar.x({cwd})` returns a Promise with no `.on`/`.pipe` in 8.x.
+>
+> The frontend range touches `package.json`, `package-lock.json`, `app.config.ts`,
+> `root.component.ts`, `tsconfig.app.json` (all **byte copies of the pin**: `ebc2246f…`,
+> `3075c493…`, `431f0d92…`, `f1c7e656…`, `38469762…`) and the patched `app.component.ts`, which
+> merged **clean (0 conflicts)** with `git merge-file -p --diff3` against the `5c86a2551f` pin as
+> base; upstream's change is its file header (the `ChangeDetectionStrategy` import), its
+> `@Component` metadata and `APP_VERSION` 1.20.0 → 1.21.0, the hub patch is the
+> `API`-derivation header — disjoint regions. Patch set **unchanged in content**:
+> `app.component.ts` 23 hub lines (adds md5 `b9722d3b…`) over 9 upstream (`fbb0c9c8…`), 9 hunks
+> at default context and 10 at `-U0`, at **both** pins, with the vendored merged file a new blob
+> `a35813ac…`. `server.ts` did not move at all this range (blob `b2211fb6…` at both pins — identical
+> upstream files, so the vendored-vs-pin diff input is identical on both sides), so its patch set is
+> the `723bec9` one by construction — 116 hub lines (`22cee86a…`) over 11 upstream
+> (`08b00b15…`), 10 hunks at default context / 15 at `-U0`.
+>
+> **Hub-side facts, all measured.** `frontend-builder` was ALREADY `node:22-bookworm-slim` here (as
+> are `drivepod-build`, `frogrock-build`, `bgutil-build` and `runtime`), so the migration needs NO
+> hub Dockerfile change; the stage that had to move was upstream's own stage 1 (`node:20` → `22` in
+> `a1b0682662`). What node 20 actually does with the 22 lock, so the engines claim is not folklore:
+> `npm ci` installs it (317 packages, EBADENGINE warnings only) but `ng build` exits 3 — "The Angular
+> CLI requires a minimum Node.js version of v22.22.3 or v24.15.0 or v26.0.0". On 22 the vendored lock
+> installs and builds rc 0 (core 22.3.2, cli 22.3.0, typescript 6.0.3), and `tar`/`glob`/`minimatch`/
+> `pacote`/`cacache`/`node-gyp`/`istanbul-lib-instrument` are absent from the 457-entry **lockfile
+> itself**, not merely from the installed tree — the advisories close by the packages ceasing to be
+> dependencies of anything. `drivepod-build`'s npm ci is unaffected by the backend overrides beyond
+> installing them: the baked image reports effect 3.22.6, deepmerge-ts 8.0.2, `@prisma/config` still
+> 6.19.3. **Rebuild owed for BOTH halves**: `COPY stack/drivepod/frontend/` feeds `frontend-builder`,
+> whose build here is `main-XGJ4EHE3.js` (389 263 B, sha256 `370d28bd…`, `APP_VERSION "1.21.0"`,
+> `22.3.2` present, `changeDetection:1` on both components) — NOT upstream's host-built
+> `main-K2QBZI3I.js` (389 054 B), because this tree carries the hub's patched `app.component.ts` — and
+> `COPY stack/drivepod/backend/package*.json` feeds `drivepod-build`. Platform suite **417 passed / 0
+> skipped** on this image. `AGENTS.md`/`ARCHITECTURE.md`/`INTELLIGENCE.md`/`tests/` are not `COPY`'d
+> (`ARCHITECTURE.md` re-installs as byte copy `8e7cf56c…`).
+>
+> **All 21 alerts CLOSED — GitHub did it, automatically, ~40 min after the fix landed.** Every one
+> reads `state: fixed` with `fixed_at` 2026-12-02T12:59:20–23Z and the repo now reports **0 open**
+> (newest page: 100 alerts, all `fixed`). Closing is a SCANNER act, not a push act: Dependabot
+> re-evaluated `main` at 12:59Z — after the `f4110bace1` push at 06:46Z — and closed all 21 in one
+> pass, so alerts that still read `open` right after a dependency fix are scan lag, not pending work.
+> Nothing here needed a dismiss, and the dismiss verb is not reachable in this API version anyway:
+> `PUT` on an alert answers 404, `PATCH {"dismissal_reason": …}` 422s ("not a permitted key"),
+> `PATCH {"state":"dismissed"}` 409s `Fixed alerts cannot be dismissed or reopened`, and GraphQL has
+> no `dismissDependabotAlert` field. Corroborating truth while they were still open:
+> `.../dependency-graph/sbom` for `main` already listed 596 packages with `tar`/`glob`/`minimatch`/
+> `pacote`/`cacache`/`node-gyp` ABSENT, `effect` 3.22.6, `deepmerge-ts` 8.0.2, `@prisma/config` 6.19.3
+> and `@angular/core` 22.3.2; `reachability.verdict` was `"disabled"` (analysis off for this repo).
+> Confirm a cleanup against the SBOM and the lockfiles; treat the alert list as eventual-consistent.
+>
 > **2026-12-02 re-vendor (`661236da43` → `5c86a2551f`), one doc line.** DrivePod fixed a stale
 > current-state claim in its own `ARCHITECTURE.md` (the stated `APP_VERSION` constant, 1.19.0 →
 > 1.20.0 — the bump its frontend change in `661236da43` made). `git rev-parse` proves every OTHER

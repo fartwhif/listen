@@ -1,4 +1,4 @@
-import { Component, signal, OnInit, effect, OnDestroy, AfterViewInit, ViewChild, ElementRef, inject, NgZone } from '@angular/core';
+import { Component, ChangeDetectionStrategy, signal, OnInit, effect, OnDestroy, AfterViewInit, ViewChild, ElementRef, inject, NgZone } from '@angular/core';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
@@ -92,6 +92,9 @@ export function mountBase(baseURI: string): string {
 
 @Component({
   selector: 'app-main',
+  // Angular 22 defaults an undeclared component to OnPush; Eager keeps the
+  // always-check behavior this app has run on since Angular 21.
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: true,
   imports: [CommonModule, FormsModule],
   templateUrl: './app.component.html',
@@ -156,7 +159,7 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
    // SKIP MARKS WATCHED: treat skip-next as if the track finished playing
    skipMarksWatched = signal(false);
 
-  private readonly APP_VERSION = '1.20.0';   // ← bumped for the channel add/delete error reporting (settings defaults still mirror CONFIG_DEFAULTS)
+  private readonly APP_VERSION = '1.21.0';   // ← bumped for the Angular 22 migration (settings defaults still mirror CONFIG_DEFAULTS)
 
   activeTab = signal<'queue' | 'harvest' | 'settings' | 'import' | 'protected' | 'watched'>('queue');
   protectedPlaylist = signal<Video[]>([]);

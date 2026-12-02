@@ -47,7 +47,7 @@ startup — the deployment is reached over a VPN tunnel, not a public port.
 
 ```
 drivepod/
-├── Dockerfile                 # 2-stage: Angular build → node:20-bookworm-slim runtime
+├── Dockerfile                 # 2-stage: Angular build (node:22) → node:20-bookworm-slim runtime
 ├── docker-compose.yml         # drivepod + drivepod-bgutil, external net `shared`
 ├── drivepod-ngnix             # nginx vhost (SPA + /api proxy + /cache + no-cache index)
 ├── entrypoint.sh              # sources .env, up WireGuard, prisma db push, node + nginx
@@ -83,7 +83,7 @@ Key structural facts:
   components; tabs are `@if (activeTab() === …)` blocks in a single template.
   **There is no login page, no auth guard, no HTTP interceptor** — the router
   has exactly one route (`''` → AppComponent, wildcard redirects to it).
-- **Frontend app version constant**: `1.20.0` (`APP_VERSION` in app.component.ts —
+- **Frontend app version constant**: `1.21.0` (`APP_VERSION` in app.component.ts —
   a console banner only; the bundle hashes are what bust caches).
 
 ---
@@ -142,8 +142,9 @@ music.)
 
 ### 3.4 Image build (`Dockerfile`)
 
-Stage 1: `node:20-bookworm-slim` builds the Angular app
-(`ng build --configuration=production`).
+Stage 1: `node:22-bookworm-slim` builds the Angular app
+(`ng build --configuration=production`); the 22 line is forced by Angular 22's own
+`engines` (`^22.22.3 || ^24.15.0 || >=26`), not a preference. Stage 2 stays on 20.
 
 Stage 2 runtime installs (all required, several are easy to miss):
 
@@ -1054,7 +1055,7 @@ otherwise re-download, then `upsert` (preserving the original `publishedAt`).
 ## 12. Frontend (`frontend/src/app/`)
 
 Single standalone `AppComponent` (selector `app-main`) under a one-route
-router. Angular 21 + Tailwind; signals for all state; no RxJS in the component
+router. Angular 22 + Tailwind; signals for all state; no RxJS in the component
 except `HttpClient` subscriptions. Dark, mobile-first, car-optimized UI.
 
 ### 12.1 Tabs (signal `activeTab`, no router)
