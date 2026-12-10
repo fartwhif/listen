@@ -114,8 +114,15 @@ def test_gen_conf_still_names_a_file_url_the_repair_can_parse():
 def test_the_t2_harness_runs_on_a_node_that_has_sqlite():
     """The repair needs `node:sqlite`; node:20 does not ship it. The harness
     that drives the real compiled backend must run on node:22 (the image's
-    version), or section 27 dies with ERR_UNKNOWN_BUILTIN_MODULE."""
-    sh = vendored("drivepod", "tests", "run-scratch.sh")
+    version), or section 27 dies with ERR_UNKNOWN_BUILTIN_MODULE. The harness
+    is a vendored test file, so it is searched in both layouts like the rest
+    of this suite; a layout that ships no tests has nothing to assert."""
+    cands = [os.path.join(base, "stack", "drivepod", "tests", "run-scratch.sh")
+             for base in (REPO, PLATFORM)]
+    cands.append("/srv/stack/drivepod/tests/run-scratch.sh")
+    sh = next((c for c in cands if os.path.isfile(c)), None)
+    if sh is None:
+        pytest.skip("no vendored drivepod tests in this layout")
     with open(sh, encoding="utf-8") as fh:
         text = fh.read()
     assert "node:22" in text, "run-scratch.sh is not on node:22"
