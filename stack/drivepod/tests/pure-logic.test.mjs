@@ -2430,6 +2430,90 @@ exec sleep 3600
 
   await prisma.video.deleteMany({ where: { videoId: keepRow26 } });
 }
+
+// ── 27. repairSqliteJournal / enableWalMode — the stuck-writer self-heal ──
+// The 2026-12-09 incident: a wedged write transaction left a hot `-journal`
+// whose lock outlived the writer, and every route answered 500 for hours while
+// the process looked healthy. These assertions drive the REAL exported repair
+// against both failure shapes and the live-writer shape it must NOT touch.
+{
+  const { repairSqliteJournal, databaseFileFromUrl, enableWalMode } = server;
+
+  // (a) URL parsing: the only shape Prisma accepts for SQLite is `file:<path>`.
+  t('repair: databaseFileFromUrl parses the file: URL and nothing else',
+    databaseFileFromUrl('file:/data/users/owner/database.db') === '/data/users/owner/database.db'
+      && databaseFileFromUrl('file:rel.db') === 'rel.db'
+      && databaseFileFromUrl('postgres://x/y') === null
+      && databaseFileFromUrl(undefined) === null,
+    JSON.stringify(databaseFileFromUrl('file:/data/users/owner/database.db')));
+
+  const repDir = fs.mkdtempSync(path.join(os.tmpdir(), 'repair27-'));
+  const repDb = path.join(repDir, 't.db');
+
+  // (b) A clean database has no sidecar: repair is a no-op and changes nothing.
+  {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(repDb);
+    db.exec('create table x(v int)');
+    db.exec('insert into x values (1)');
+    db.close();
+    repairSqliteJournal(repDb);
+    t('repair: a clean database is left alone (no sidecar to find)',
+      !fs.existsSync(repDb + '-journal'), '');
+  }
+
+  // (c) The incident shape, rebuilt: DELETE mode + a journal SQLite will not
+  // replay + NO live writer. The repair must remove the stale sidecar and the
+  // database must still open with its rows intact.
+  {
+    fs.writeFileSync(repDb + '-journal', Buffer.alloc(64)); // torn header
+    repairSqliteJournal(repDb);
+    const gone = !fs.existsSync(repDb + '-journal');
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(repDb);
+    const rows = db.prepare('select count(*) c from x').get().c;
+    db.close();
+    t('repair: a stale journal with no live writer is removed, rows intact',
+      gone && rows === 1, `journal gone=${gone} rows=${rows}`);
+  }
+
+  // (d) The live-writer shape: a real write transaction held by another
+  // connection. The repair must NOT delete the journal out from under it.
+  {
+    const { spawn } = require('child_process');
+    const holder = spawn(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(${JSON.stringify(repDb)});
+      db.exec('PRAGMA busy_timeout = 30000');
+      db.exec('BEGIN IMMEDIATE');
+      db.exec('insert into x values (2)');
+      setTimeout(() => { db.exec('ROLLBACK'); db.close(); }, 4000);
+    `], { stdio: 'ignore' });
+    await new Promise(r => setTimeout(r, 800)); // let the writer take the lock
+    // Force a journal to exist: the writer's transaction is open in DELETE mode.
+    const hadJournal = fs.existsSync(repDb + '-journal');
+    repairSqliteJournal(repDb);
+    const journalAfter = fs.existsSync(repDb + '-journal');
+    t('repair: a journal owned by a LIVE writer is left alone',
+      hadJournal && journalAfter, `had=${hadJournal} after=${journalAfter}`);
+    holder.kill();
+    await new Promise(r => holder.on('exit', r));
+  }
+
+  // (e) enableWalMode actually switches the mode, and the mode sticks.
+  {
+    const { DatabaseSync } = require('node:sqlite');
+    enableWalMode(repDb);
+    const db = new DatabaseSync(repDb);
+    const mode = db.prepare('pragma journal_mode').get().journal_mode;
+    db.close();
+    t('repair: enableWalMode puts the database in WAL mode and it sticks',
+      String(mode).toLowerCase() === 'wal', `mode=${mode}`);
+  }
+
+  fs.rmSync(repDir, { recursive: true, force: true });
+}
+
 await prisma.$disconnect();
 console.log(fail === 0 ? `\nT2 PASS — ${pass} assertions\n` : `\nT2 FAIL — ${fail}/${pass + fail} failed\n`);
 process.exit(fail === 0 ? 0 : 1);

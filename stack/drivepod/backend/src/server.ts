@@ -203,6 +203,135 @@ function tame(p: string): string {
   return (p.startsWith('/') ? '/' : '') + parts.join('/');
 }
 
+/** True when the database file asks for WAL journal mode (the hub always does;
+ *  a standalone install that never migrated stays on SQLite's DELETE default). */
+function usesWal(dbFile: string): boolean {
+  try {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(dbFile, { readOnly: true });
+    try {
+      const row = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+      return !!row && String(row.journal_mode).toLowerCase() === 'wal';
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Clear a stuck SQLite journal/WAL sidecar before Prisma opens the database.
+ *
+ *  The failure shape this exists for (observed in production 2026-12-09: every
+ *  DrivePod route answered 500 for hours while the process itself looked
+ *  healthy): a write transaction dies mid-flight in DELETE journal mode and
+ *  leaves a `-journal` file whose writer lock outlives the transaction. Every
+ *  later reader then blocks on that lock and times out. SQLite only replays a
+ *  journal a fresh connection can still open, so a wedged lock makes the
+ *  database look permanently "locked" from every side except a restart.
+ *
+ *  The repair therefore probes, then acts on what the probe proves:
+ *  - no sidecar: nothing to do;
+ *  - sidecar present AND the database is lock-free (a probe connection with a
+ *    short busy timeout can take a write transaction): no live writer exists,
+ *    so whatever sidecar SQLite did not replay is stale — remove it. This is
+ *    exactly what restarting the wedged process achieves, without the restart;
+ *  - sidecar present AND the database is locked: a writer is alive; deleting
+ *    its journal would corrupt the database. Log and leave it alone.
+ *
+ *  WAL mode gets the same treatment for its `-shm`/`-wal` pair (a stale shm
+ *  whose writer is gone can still wedge readers).
+ *
+ *  Set DRIVEPOD_SKIP_JOURNAL_REPAIR=1 to bypass (tests that want the raw
+ *  failure mode). */
+export function repairSqliteJournal(dbFile: string): void {
+  if (process.env.DRIVEPOD_SKIP_JOURNAL_REPAIR === '1') return;
+  const wal = usesWal(dbFile);
+  const sidecars = wal
+    ? [dbFile + '-shm', dbFile + '-wal']
+    : [dbFile + '-journal'];
+  const present = sidecars.filter(f => fs.existsSync(f));
+  if (present.length === 0) return; // nothing was left half-written
+
+  console.log(`🔧 [Journal] Found leftover SQLite ${wal ? 'WAL' : 'DELETE-mode'} sidecar(s) ${present.map(p => path.basename(p)).join(', ')} for ${dbFile} - probing`);
+
+  // Probe with a short busy timeout: it replays a journal SQLite can parse,
+  // and its verdict on the write lock tells us whether a writer is alive.
+  let locked = false;
+  try {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(dbFile);
+    try {
+      db.exec('PRAGMA busy_timeout = 250');
+      db.exec('BEGIN IMMEDIATE');
+      db.exec('ROLLBACK');
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/locked|busy/i.test(msg)) {
+      locked = true;
+      console.error(`❌ [Journal] Database is locked by a live writer (${msg}) - leaving the sidecar(s) alone`);
+    } else {
+      console.error(`❌ [Journal] Probe failed (${msg}) - leaving the sidecar(s) alone`);
+    }
+  }
+  if (locked) return;
+
+  const left = sidecars.filter(f => fs.existsSync(f));
+  if (left.length === 0) {
+    console.log(`🔧 [Journal] Probe replayed/cleared the sidecar(s) - database is clean`);
+    return;
+  }
+  // Lock-free but the sidecars survived: SQLite declined to replay them (torn
+  // header, or a journal from a writer that is gone). Stale by definition —
+  // remove them; this is the restart-cleanup, done in-process.
+  try {
+    for (const f of left) fs.unlinkSync(f);
+    console.log(`🔧 [Journal] Removed stale sidecar(s) ${left.map(p => path.basename(p)).join(', ')} - database is clean`);
+  } catch (err) {
+    console.error(`❌ [Journal] Could not remove stale sidecar(s) (${err instanceof Error ? err.message : err})`);
+  }
+}
+
+/** Resolve a Prisma `file:` DATABASE_URL to the database file it names. */
+export function databaseFileFromUrl(url: string | undefined): string | null {
+  if (!url) return null;
+  const m = /^file:(.+)$/.exec(url);
+  return m ? m[1] : null;
+}
+
+/** Switch the database to WAL journal mode (readers never block writers).
+ *  Best-effort: a database that refuses WAL keeps DELETE mode and logs why. */
+export function enableWalMode(dbFile: string): void {
+  try {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(dbFile);
+    try {
+      const row = db.prepare('PRAGMA journal_mode = WAL').get() as { journal_mode?: string } | undefined;
+      if (row && String(row.journal_mode).toLowerCase() === 'wal') {
+        console.log(`🔧 [Journal] ${dbFile} is in WAL mode`);
+      } else {
+        console.log(`⚠️  [Journal] WAL mode was refused for ${dbFile} (got ${row ? JSON.stringify(row) : 'no row'}) - staying in DELETE mode`);
+      }
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    console.error(`⚠️  [Journal] Could not enable WAL for ${dbFile} (${err instanceof Error ? err.message : err}) - staying in DELETE mode`);
+  }
+}
+
+// Repair + WAL setup BEFORE the first connection exists.
+{
+  const dbFile = databaseFileFromUrl(process.env.DATABASE_URL);
+  if (dbFile) {
+    repairSqliteJournal(dbFile);
+    enableWalMode(dbFile);
+  }
+}
+
 const prisma = new PrismaClient();
 // The RSS fetch identity is fixed here on purpose: it is NOT the Settings-tab UA
 // (CONFIG_DEFAULTS.userAgent below), which only reaches yt-dlp and is overwritten

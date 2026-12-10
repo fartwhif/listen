@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `1a4d4a2779a0445bf91fa933355901c6561783bf` (2026-12-02) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `e43c0d1` (2026-12-09) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -41,7 +41,28 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ 1a4d4a2
+## `stack/drivepod/` — DrivePod @ e43c0d1
+
+> **2026-12-09 re-vendor (`1a4d4a2` → `e43c0d1`): the stuck-journal self-heal + WAL.** Upstream
+> `e43c0d1` adds, before the first Prisma connection exists: `repairSqliteJournal()` (probe the
+> database with one short-busy-timeout connection; replay a journal SQLite can, remove a sidecar
+> that survives with NO live writer — the restart-cleanup in-process — and leave a sidecar behind a
+> live writer's lock alone) and `enableWalMode()` (the database switches to WAL, so readers never
+> block writers again). Motivated by the 2026-12-09 incident: a wedged write transaction left a
+> DELETE-mode `-journal` whose lock outlived the writer, and every DrivePod route answered 500 for
+> hours while the process looked healthy. T2 section 27 drives both failure shapes and the
+> live-writer shape against the real exports; `tests/run-scratch.sh` moves to `node:22-bookworm`
+> (where `node:sqlite` exists — node:20 does not have it).
+>
+> **Merge shape:** `server.ts` merged with `git merge-file` against the `1a4d4a2` pin, **0
+> conflicts**; the hub patch set is proven unchanged in content — the vendored-vs-pin added/removed
+> line-SETS (sorted) are identical at both pins: 121 hub lines over 11 upstream lines, 11 hunks at
+> default context either way. `tests/pure-logic.test.mjs` and `tests/run-scratch.sh` are byte
+> copies of the pin. **Rebuild owed for the BACKEND only** (`COPY stack/drivepod/backend/` bakes
+> `dist/` and `src/`); the frontend is untouched.
+>
+> **Prior pin (`1a4d4a2`, 2026-12-02):** the six dependabot PRs and the two build changes they
+> need — see the record below.
 
 > **2026-12-02 re-vendor (`8930c31a3e` → `1a4d4a2779`): the six dependabot PRs, and the two
 > build changes they need.** Upstream landed PRs #9/#14/#10/#13/#12/#11 (express 5.3.0 +
