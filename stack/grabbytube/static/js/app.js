@@ -1345,7 +1345,11 @@ function srcAcoustid(a) {
     bits.push(`match: ${a.matched[0]} - ${a.matched[1]} ` +
               `(${Math.round((a.matched[3] || 0) * 100)}%)`);
   }
-  return `<span class="src-fact" title="${escAttr((a.top || []).join('\n'))}">` +
+  // `top` is a STRING ("artist - title" of the first catalogued recording,
+  // tunester's _acoustid_brief), not a list - joining it threw and killed the
+  // whole panel render.
+  const top = Array.isArray(a.top) ? a.top.join('\n') : (a.top || '');
+  return `<span class="src-fact" title="${escAttr(top)}">` +
     `fingerprint: ${esc(bits.join(', '))}</span>`;
 }
 

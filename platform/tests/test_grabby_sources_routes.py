@@ -475,7 +475,7 @@ def test_the_panel_reports_the_library_alongside_the_evidence(tmp_path, monkeypa
     row = {"gate": "acoustid", "result": "rejected", "why": "live version",
            "key": SOURCE, "bytes": 21200, "ext": "flac", "uploader": "Usenet",
            "title": "Bad Blood (live)",
-           "acoustid": {"best": 0.99, "nrecs": 6, "top": ["a"],
+           "acoustid": {"best": 0.99, "nrecs": 6, "top": "a",
                         "matched": ["r", "Bad Blood (live)", "rel", 0.99]},
            "llm": {"version": "live", "match": False, "reason": "crowd"},
            "answers": [{"state": "fresh", "kind": "reference",
@@ -782,7 +782,7 @@ def test_the_panel_is_wired_to_the_routes_the_hub_serves(tmp_path):
     assert "btn-source-use" in appjs and "btn-sources-track" in appjs
     # Cache-bust bumped: the gateway serves this file, and a stale copy would
     # ship a panel that posts the wrong shape to a guarded route.
-    assert "app.js?v=30" in html
+    assert "app.js?v=31" in html
     assert 'id="sources-modal"' in html and 'id="sources-body"' in html
     # Escaping checked as a PROPERTY of the panel's own region rather than
     # against hand-copied substrings (which here sliced a range the renderer had
