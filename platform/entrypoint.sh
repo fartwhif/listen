@@ -44,6 +44,16 @@ if [ -n "$WG_PRIVATE_KEY" ] && [ -n "$WG_PEER_PUBLIC_KEY" ] && [ -n "$WG_PEER_EN
     while read -r net dev; do
       ip route replace "${net}" dev "${dev}" table 51820 2>/dev/null || true
     done
+  # A full-tunnel peer (AllowedIPs 0.0.0.0/0) makes table 51820's default route
+  # the ONLY default in the container, and the handshake itself egresses through
+  # it - so with no default in the MAIN table the tunnel can never complete
+  # (2026-12-25: listen's wg0 sat at "0 B received" for hours after a host
+  # reboot because the bridge's default route was missing from main). Re-add
+  # the bridge gateway as main's default whenever the tunnel owns the default.
+  if ip -4 route show table 51820 | grep -q '^default '; then
+    GW=$(ip -4 route show table main | awk '/scope link/ {print $3; exit}')
+    [ -n "$GW" ] && ip route replace default via "$GW" dev eth0 2>/dev/null || true
+  fi
   wg show
 else
   echo "wireguard: WG_* env unset, running without the tunnel"
