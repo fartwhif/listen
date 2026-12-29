@@ -53,7 +53,14 @@ def env_for(tmp_path, cap="2", maxwait=None):
 
 
 def lockable(slot_file):
-    """True when nothing holds this slot — the same test the gate itself makes."""
+    """True when nothing holds this slot — the same test the gate itself makes.
+
+    The gate creates its slot directory before the first probe.  The test can
+    run before that mkdir: flock then exits 66 because the directory is absent,
+    which is NOT evidence that a token is held.  Create the directory first so
+    the probe measures the lock, rather than the startup race.
+    """
+    slot_file.parent.mkdir(parents=True, exist_ok=True)
     return subprocess.run(
         ["flock", "-n", str(slot_file), "-c", "true"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

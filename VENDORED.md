@@ -16,7 +16,7 @@ that is the invariant to preserve when re-vendoring, and the thing to test.
 
 | Tree | Upstream | SHA | Patched files |
 |---|---|---|---|
-| `stack/drivepod/` | `fartwhif/DrivePod` | `e43c0d1` (2026-12-09) | 2 |
+| `stack/drivepod/` | `fartwhif/DrivePod` | `6a3244034c7ce6552edc4d7d144938df67f89346` (2026-12-29) | 2 |
 | `stack/grabbytube/` | `fartwhif/GrabbyTube` | `0e6c178b69561946fc89ff6a52d3517d2ca00c54` (2026-12-01) | 8 |
 | `stack/tunester/` | `fartwhif/tunester` | `3b53dcab808065d75c55ed9de703dfb10d225e8b` (2026-12-01) | 3 |
 | `stack/frogrock/` | `fartwhif/FrogRock` | `7585c5479ad23d234065c379761a78de2c266591` | 2 |
@@ -41,8 +41,29 @@ moves the real state to `/data`, where the hub keeps it.
 
 ---
 
-## `stack/drivepod/` — DrivePod @ e43c0d1
+## `stack/drivepod/` — DrivePod @ 6a32440
 
+> **2026-12-29 (`347c5b6` → `6a32440`): full-width dark background.** Upstream commit
+> `6a3244034c7ce6552edc4d7d144938df67f89346` changes only `frontend/src/styles.css`: the root
+> `html` and `body` now use `#09090b`, matching the app's dark content background. The vendored
+> stylesheet is a byte copy of that commit; the two hub-patched files are untouched. Rebuild the
+> hub image to deploy it.
+>
+> **2026-12-29 re-vendor (`e43c0d1` → `347c5b6`): the open dependency PRs are merged upstream.**
+> The range changes exactly four files: `backend/package.json`, `backend/package-lock.json`,
+> `frontend/package.json`, and `frontend/package-lock.json`. Each installs byte-identically to the
+> upstream pin; the two hub-patched files (`backend/src/server.ts` and
+> `frontend/src/app/app.component.ts`) have identical upstream blobs at both pins, so the existing
+> hub patches remain unchanged. The dependency updates are `dotenv` 18, `@types/node-cron` 4.6,
+> `express-rate-limit` 8.7.6, the backend drift group, Angular 22.3.3 / CLI 22.3.1,
+> PostCSS 8.5.35, Prettier 3.10.3, and `domutils` 4.1.2. Rebuild both the backend and frontend
+> halves of the hub image; the upstream production builds and the isolated backend/frontend
+> installs passed before the standalone deployment.
+>
+> The hub test helper also creates the slot directory before probing `flock`: a missing directory
+> returns exit 66, which is not evidence of a held token. The platform suite passes 464 tests with
+> that startup race removed.
+>
 > **2026-12-09 re-vendor (`1a4d4a2` → `e43c0d1`): the stuck-journal self-heal + WAL.** Upstream
 > `e43c0d1` adds, before the first Prisma connection exists: `repairSqliteJournal()` (probe the
 > database with one short-busy-timeout connection; replay a journal SQLite can, remove a sidecar
