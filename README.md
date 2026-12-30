@@ -210,6 +210,10 @@ user in two partitions needs two sessions, and one session cannot read the
 other partition. Long-lived headless callers (scripts, other containers) use
 `hub user key <name>` and send it as `Authorization: Bearer`.
 
+GrabbyTube's guarded write endpoints accept either `X-Grabby-Token` or the same
+Listen session/API key used by the gateway. The browser's API Token field is
+optional; signing into Listen is sufficient for delete, clear, and edit writes.
+
 ## Configure
 
 `cp .env.example .env`, then fill it: WG keys, `SITE_DOMAIN`,

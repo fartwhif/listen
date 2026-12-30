@@ -874,8 +874,9 @@ only on a harvest — still lists the track. A hard 404 there made the Delete ke
 alert "Video not found" and change nothing, forever, on an id that would never
 come back (2026-11-17).
 - **Remote first, fail-closed**: `DELETE http://grabbytube:8101/tracks/<id>`
-  with `X-Grabby-Token` (shared secret `GRABBY_API_TOKEN` in both projects'
-  env). Remote 200/404 → proceed; anything else → 502 and **nothing local is
+  with `X-Grabby-Token` or a valid Listen session/API key (shared secret
+  `GRABBY_API_TOKEN` remains available for direct callers). Remote 200/404 →
+  proceed; anything else → 502 and **nothing local is
   touched** (GrabbyTube is the single writer of its catalog/index/files).
 - Local: delete the DB row (`isGrabby:true` scope — 0 rows is fine and normal,
   `localRecords: 0`), prune the shufflebag entry, regenerate the index (the
@@ -976,7 +977,7 @@ setting the UI forgot.
 | `CACHE_DIR` / `DATA_DIR` / `DATABASE_URL` | backend | required — backend exits if missing |
 | `NGINX_PORT` (default 24320) / `VPS_IP` (default 0.0.0.0) | compose | host port map |
 | `WG_PRIVATE_KEY` / `WG_ADDRESS` / `WG_DNS` / `WG_PEER_PUBLIC_KEY` / `WG_PEER_ALLOWEDIPS` / `WG_PEER_ENDPOINT` / `WG_PEER_PERSISTENT_KEEPALIVE` | entrypoint | WireGuard client; tunnel skipped if the three required vars are absent |
-| `GRABBY_API_TOKEN` | backend | shared secret for the remote grabby delete |
+| `GRABBY_API_TOKEN` | backend | optional direct-caller shared secret; Listen session/API key also authorizes |
 
 ---
 
@@ -1585,8 +1586,8 @@ Repo is normalized to **LF** (commit `2e7c3de`; `.gitattributes`
 - **No auth on the stream endpoint** — audio is streamable by URL to anyone
   who can resolve the hostname (acceptable for a personal deployment; the
   content is the user's own subscription).
-- The `X-Grabby-Token` shared-secret pattern is the only inter-service auth
-  in the stack.
+- GrabbyTube writes accept the `X-Grabby-Token` shared secret or the Listen
+  session/API key; the gateway remains the browser perimeter.
 - index.json carries full video metadata + DB internals (cuid ids,
   createdAt) — fine over the VPN, keep it that way.
 

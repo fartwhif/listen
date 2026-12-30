@@ -11,6 +11,7 @@ const API = (() => {
     return ""; // not reachable in a browser; keeps the page usable
   }
 })();
+// Optional direct API credential; a Listen session is enough for guarded writes.
 let grabbyToken = localStorage.getItem('grabbyToken') || '';
 
 // --- Helpers ---
@@ -828,7 +829,7 @@ async function saveTrackEdit(videoId, artist, title) {
     refreshStats();
   } catch (err) {
     // Editor stays open with whatever was typed, so the save can be retried
-    // (token fixed in Settings) or cancelled.
+    // (Listen sign-in or the optional token) or cancelled.
     alert('Save failed: ' + err.message);
     if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
   }

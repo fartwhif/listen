@@ -1,10 +1,13 @@
 """GrabbyTube - YouTube to MP3 web app."""
+import asyncio
 import logging
 import os
 import re as _re
 from contextlib import asynccontextmanager
 from hmac import compare_digest
+from urllib.parse import quote
 
+import aiohttp
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -54,9 +57,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="GrabbyTube", lifespan=lifespan)
 
 # Guarded endpoints require a shared secret (X-Grabby-Token header) when
-# GRABBY_API_TOKEN is set. Protects the public API (grabbytube.example.com) from
-# arbitrary track deletion / name rewrites / library-wide flag resets; DrivePod
-# sends the same token from its .env.
+# GRABBY_API_TOKEN is set. A valid Listen session or API key is an alternative:
+# the browser does not need a second token. DrivePod can still use the shared
+# secret for direct loopback calls.
 PROTECTED_DELETE_PATHS = (
     "/tracks/",          # DELETE /tracks/{video_id}, POST /tracks/batch-delete
     "/jobs",             # DELETE /jobs, /jobs/all
@@ -73,9 +76,44 @@ PROTECTED_POST_PATHS = (
 _PROTECTED_POST_TRACK_META = _re.compile(r"^/tracks/[^/]+/meta$")
 # POST /tracks/{video_id}/sources makes one cached candidate this track's audio
 # (a manual override of a tuning verdict): the same class of change - library
-# audio gets replaced - so the same token. The GET on that path is a read and
+# audio gets replaced - so the same write guard. The GET on that path is a read and
 # stays unguarded.
 _PROTECTED_POST_TRACK_SOURCES = _re.compile(r"^/tracks/[^/]+/sources$")
+
+
+async def _listen_write_allowed(request: Request) -> bool:
+    """Validate the original Listen credentials for a guarded write.
+
+    The gateway gates this mount too, but GrabbyTube is also published directly
+    on :8101. Do not trust an X-User header a direct caller could invent: ask
+    hubauth to validate the cookie, bearer key, or ?key= credential instead.
+    """
+    if not settings.partition_slug:
+        return False
+    cookie = request.headers.get("cookie", "")
+    authorization = request.headers.get("authorization", "")
+    query = getattr(request.url, "query", "")
+    if not cookie and not authorization and not query:
+        return False
+    url = (f"{settings.hub_auth_url}/gate/"
+           f"{quote(settings.partition_slug, safe='')}")
+    if query:
+        url += "?" + query
+    headers = {"Cookie": cookie, "Authorization": authorization}
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    client = getattr(request, "client", None)
+    if not forwarded_for and client is not None:
+        forwarded_for = client.host
+    if forwarded_for:
+        headers["X-Forwarded-For"] = forwarded_for
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                    url, headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=5)) as response:
+                return response.status == 200
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        return False
 
 
 @app.middleware("http")
@@ -86,9 +124,17 @@ async def verify_guarded_token(request: Request, call_next):
     ) or (request.method == "POST" and (path in PROTECTED_POST_PATHS
                                         or _PROTECTED_POST_TRACK_META.match(path)
                                         or _PROTECTED_POST_TRACK_SOURCES.match(path)))
-    if is_destructive and settings.api_token and not compare_digest(request.headers.get("x-grabby-token", ""), settings.api_token):
-        return JSONResponse(status_code=401, content={"detail": "Invalid or missing token"})
-    return await call_next(request)
+    if not is_destructive or not settings.api_token:
+        return await call_next(request)
+    if compare_digest(request.headers.get("x-grabby-token", ""),
+                      settings.api_token):
+        return await call_next(request)
+    if await _listen_write_allowed(request):
+        return await call_next(request)
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "Invalid or missing token or Listen session"},
+    )
 
 
 app.include_router(router)

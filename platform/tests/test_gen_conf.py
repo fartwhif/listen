@@ -331,6 +331,13 @@ def test_tenant_env_values_a_supervisor_parser_accepts(two):
     assert tenant["TUNESTER_TRIALS"] == "3"
 
 
+def test_grabby_gets_the_listen_identity_gate_config(two, monkeypatch):
+    monkeypatch.delenv("HUB_AUTH_URL", raising=False)
+    monkeypatch.delenv("HUB_COOKIE", raising=False)
+    tenant = env_of(program_blocks(gen.supervisor_conf(two))["grabbytube-family"])
+    assert tenant["HUB_AUTH_URL"] == "http://127.0.0.1:8099"
+
+
 def test_tenant_env_ignores_non_env_setting_names(two, monkeypatch):
     two["partitions"]["family"]["settings"] = {"lowercase": "x", "9BAD": "y",
                                                "GOOD_ONE": "z"}

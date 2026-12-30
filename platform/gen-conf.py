@@ -306,6 +306,8 @@ def tenant_vals(slug: str, spec: dict) -> dict:
         "HOME": f"{DATA}/vaults/{spec['vault_slug']}",
         "HUB_DB": f"{DATA}/hub.db",
         "HUB_PORT": "8099",
+        "HUB_AUTH_URL": os.environ.get(
+            "HUB_AUTH_URL", "http://127.0.0.1:8099").rstrip("/"),
     }
     if spec["index"] == 0:
         vals["RADIO_PORT"] = str(p["radio"])

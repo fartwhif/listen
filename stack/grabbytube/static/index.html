@@ -104,11 +104,11 @@
     </div>
     <div class="settings-row">
       <label for="api-token-input">API Token:</label>
-      <input type="password" id="api-token-input" placeholder="GRABBY_API_TOKEN (required for delete/clear/edit actions)" autocomplete="off">
+      <input type="password" id="api-token-input" placeholder="Optional direct API token" autocomplete="off">
       <button type="button" id="api-token-save-btn">Save</button>
       <span id="api-token-status"></span>
     </div>
-    <p style="font-size:0.8rem;color:#888;">Stored only in this browser (localStorage). Must match GRABBY_API_TOKEN in the server .env for delete/clear/title-edit to work.</p>
+    <p style="font-size:0.8rem;color:#888;">Optional for direct API access. A valid Listen sign-in is enough for guarded writes; this value is stored only in this browser.</p>
     <div class="settings-row">
       <label for="cookies-file">YouTube Cookies (.txt):</label>
       <input type="file" id="cookies-file" accept=".txt">
@@ -166,6 +166,6 @@
 </div>
 
 <!-- Relative for the same reason as the stylesheet ref. -->
-<script src="static/js/app.js?v=31"></script>
+<script src="static/js/app.js?v=32"></script>
 </body>
 </html>

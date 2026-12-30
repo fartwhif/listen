@@ -134,7 +134,8 @@ def _tree(monkeypatch, tmp_path, answers=None, **extra_env):
            "GRABBY_COOKIES_FILE": str(tmp_path / "cookies.txt"),
            "COOKIES_FILE": "", "GRABBY_YTDLP": "yt-dlp",
            "GRABBY_BGUTIL_URL": "http://bgutil.test:4416",
-           "STACK_DIR": "", "TUNESTER_BLOBS": ""}
+           "STACK_DIR": "", "TUNESTER_BLOBS": "",
+           "HUB_AUTH_URL": ""}
     env.update(extra_env)
     saved_env = {k: os.environ.get(k) for k in env}
     for k, v in env.items():
@@ -268,12 +269,13 @@ class _ReqH:
 
 
 class _GuardReq(_ReqH):
-    """Enough of one for `main`'s middleware: method, url.path, headers."""
+    """Enough of one for `main`'s middleware: method, url.path, query, headers."""
 
-    def __init__(self, method, path, headers=None):
+    def __init__(self, method, path, headers=None, query=""):
         super().__init__(headers)
         self.method = method
-        self.url = type("U", (), {"path": path})()
+        self.url = type("U", (), {"path": path, "query": query})()
+        self.client = None
 
 
 class _Req:
@@ -637,6 +639,37 @@ def test_only_the_rewrite_needs_the_token(tmp_path, monkeypatch):
         assert ask("GET", "/tracks") == "PASSED"
 
 
+def test_a_listen_session_or_api_key_can_replace_the_browser_token(
+        tmp_path, monkeypatch):
+    with _tree(monkeypatch, tmp_path,
+               answers=lambda method, url, kwargs: (
+                   http(200) if (
+                       kwargs["headers"].get("Cookie") == "listen_sess=valid"
+                       or kwargs["headers"].get("Authorization") == "Bearer lk_valid"
+                       or "key=lk_valid" in url
+                   ) else http(401)),
+               HUB_SLUG="family", HUB_AUTH_URL="http://listen.test:8099") as (
+                   mods, calls, cache):
+        guard = mods["main"].verify_guarded_token
+
+        async def call_next(req):
+            return "PASSED"
+
+        def ask(headers=None, query=""):
+            req = _GuardReq("POST", "/tracks/vidAAA/sources", headers, query)
+            return asyncio.run(guard(req, call_next))
+
+        # No X-Grabby-Token is needed when hubauth accepts the Listen identity.
+        assert ask({"cookie": "listen_sess=valid"}) == "PASSED"
+        assert ask({"authorization": "Bearer lk_valid"}) == "PASSED"
+        assert ask(query="key=lk_valid") == "PASSED"
+        assert ask({"x-grabby-token": "wrong",
+                    "cookie": "listen_sess=valid"}) == "PASSED"
+        assert ask({"cookie": "listen_sess=bad"}).status_code == 401
+        assert ask().status_code == 401
+        assert calls and all("/gate/family" in c["url"] for c in calls)
+
+
 def test_the_apply_posts_the_song_and_both_keys(tmp_path, monkeypatch):
     from fastapi import HTTPException
     catalog(tmp_path)
@@ -782,7 +815,7 @@ def test_the_panel_is_wired_to_the_routes_the_hub_serves(tmp_path):
     assert "btn-source-use" in appjs and "btn-sources-track" in appjs
     # Cache-bust bumped: the gateway serves this file, and a stale copy would
     # ship a panel that posts the wrong shape to a guarded route.
-    assert "app.js?v=31" in html
+    assert "app.js?v=32" in html
     assert 'id="sources-modal"' in html and 'id="sources-body"' in html
     # Escaping checked as a PROPERTY of the panel's own region rather than
     # against hand-copied substrings (which here sliced a range the renderer had

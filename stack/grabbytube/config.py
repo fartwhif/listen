@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     # Shared secret for destructive endpoints (DrivePod interop). Empty = auth disabled.
     api_token: str = ""
 
+    # Listen identity gate, used only when HUB_SLUG identifies a hub partition.
+    # The original cookie/bearer credential is checked against hubauth; this is
+    # an alternative to api_token for guarded writes, not a second browser token.
+    hub_auth_url: str = "http://127.0.0.1:8099"
+
     # The cookie file this instance owns: where uploads land, and where the
     # hub's per-partition vault export lives (GRABBY_COOKIES_FILE, else the
     # platform's unprefixed COOKIES_FILE, picked up in model_post_init).
@@ -88,6 +93,9 @@ class Settings(BaseSettings):
         hub_slug = os.environ.get("HUB_SLUG", "").strip()
         if hub_slug:
             self.partition_slug = hub_slug
+        hub_auth_url = os.environ.get("HUB_AUTH_URL", "").strip()
+        if hub_auth_url:
+            self.hub_auth_url = hub_auth_url.rstrip("/")
         # Same for COOKIES_FILE (GRABBY_COOKIES_FILE already won above).
         if not self.cookies_file:
             self.cookies_file = os.environ.get("COOKIES_FILE", "").strip()

@@ -29,6 +29,7 @@ if PLATFORM not in sys.path:
 # listed here leaks it into the next test.
 OWNED = (
     "HUB_DATA_DIR", "HUB_REGISTRY", "HUB_DB", "HUB_PORT", "HUB_COOKIE",
+    "HUB_AUTH_URL",
     "HUB_RADIO_PASS", "HUB_AUTH_DEBUG", "HUB_OWNER_USER", "HUB_OWNER_PASSWORD",
     "HUB_SUP_SOCK", "HUB_RELOAD_INTERVAL", "HUB_VAULT_MAX_AGE",
     "HUB_VAULT_SCAN", "HUB_VAULT_IDLE", "HUB_VAULT_RETRY",
